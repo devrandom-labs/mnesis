@@ -23,6 +23,15 @@ revision CAS for the matching schema/position/state record; a projection owns
 that pair, and failed or canceled writes require reload. See the trait docs for
 exact failure, replay and rebuild behavior.
 
+An adapter that implements `mnesis_store::inbox::CommandInbox` can guard a
+write by both stream ownership and expected version. Use `transfer_authority`
+to acquire an epoch. Use `commit_command` to append events and optionally
+record a versioned application outcome and its store receipt in one transaction.
+After a lost response, `lookup_command` reads the original receipt by stream,
+command ID and fingerprint. An eventless rejection can be recorded too.
+Ownership transfers retain recorded outcomes. Event exports omit inbox state.
+Use a consistent backend backup when recovering ownership and receipts.
+
 ## Features
 
 | Feature | Adds |

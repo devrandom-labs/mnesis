@@ -137,3 +137,7 @@ Release cursors before `ExportSession::close().await`, which waits for snapshot
 cleanup. Drop queues cleanup without waiting, using reserved capacity even when
 the ordinary job queue is full. The source store remains borrowed while a
 session is live; release sessions before `FjallStore::close().await`.
+
+## Guarded commands
+
+On the first ownership transfer of a stream, Fjall assigns it a permanent numeric command namespace in the existing point-read keyspace. This keeps command keys within the engine limit even for a maximum-length stream ID. The ownership epoch, event rows, and optional recorded outcome share the same writer ordering. Recovery takes one snapshot and at most three point reads (namespace, receipt and payload). Keeping the payload in its own key lets reads share the original bytes. The configured durability policy applies to these writes as well. Event export and import carry event history only. Restoring command ownership and receipts requires restoring the database itself.

@@ -1,0 +1,185 @@
+//! Ordinary appends and imports must wait for a guarded command on the same
+//! stream. Pause a real command between its version check and receipt write.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "database test assertions"
+)]
+
+use bytes::Bytes;
+use mnesis::Version;
+use mnesis_postgres::PostgresStore;
+use mnesis_store::envelope::pending_envelope;
+#[cfg(feature = "import")]
+use mnesis_store::import::{AtomicAppend, PlannedAppend};
+use mnesis_store::inbox::{
+    AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandOutcome, CommandWrite,
+    Recording,
+};
+use mnesis_store::{Payload, PendingBatch, RawEventStore, SchemaVersion, StreamKey};
+use sqlx::PgPool;
+use sqlx::postgres::PgConnectOptions;
+use std::num::NonZeroU64;
+use tokio::time::{Duration, timeout};
+
+#[derive(Debug)]
+enum Writer {
+    Raw,
+    #[cfg(feature = "import")]
+    Atomic,
+}
+
+impl Writer {
+    async fn append(self, store: &PostgresStore, stream: &StreamKey) {
+        let event = pending_envelope(Version::INITIAL)
+            .event_type("created")
+            .payload(Bytes::new())
+            .build()
+            .unwrap();
+        match self {
+            Self::Raw => {
+                store
+                    .append(stream, None, PendingBatch::of(&event))
+                    .await
+                    .expect("raw append");
+            }
+            #[cfg(feature = "import")]
+            Self::Atomic => {
+                // Guard the second target. Every target must participate.
+                let first = StreamKey::from_bytes([b"other/", stream.as_bytes()].concat());
+                let writes = [
+                    PlannedAppend {
+                        target: first,
+                        expected_version: None,
+                        head: event.clone(),
+                        tail: vec![],
+                    },
+                    PlannedAppend {
+                        target: stream.clone(),
+                        expected_version: None,
+                        head: event,
+                        tail: vec![],
+                    },
+                ];
+                store
+                    .atomic_append_many(&writes)
+                    .await
+                    .expect("atomic append");
+            }
+        }
+    }
+}
+
+/// Observe a specific wait edge in PostgreSQL itself. The deadline only fails
+/// the test; it never serves as evidence that an operation is blocked.
+async fn waiter(pool: &PgPool, blocker: i32, event: &str) -> i32 {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let pid: Option<i32> = sqlx::query_scalar(
+                "SELECT a.pid FROM pg_catalog.pg_stat_activity a WHERE a.datname = current_database() \
+                 AND $1 = ANY(pg_catalog.pg_blocking_pids(a.pid)) AND a.wait_event_type = 'Lock' \
+                 AND a.wait_event = $2 AND a.application_name = pg_catalog.current_setting('application_name')",
+            ).bind(blocker).bind(event).fetch_optional(pool).await.unwrap();
+            if let Some(waiting_pid) = pid {
+                return waiting_pid;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("database must show the expected blocking transaction")
+}
+
+async fn session(options: PgConnectOptions, search_path: &str) -> PgPool {
+    let pool = PgPool::connect_with(options.options([("search_path", search_path)]))
+        .await
+        .unwrap();
+    let configured: String = sqlx::query_scalar("SHOW search_path")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(configured, search_path);
+    pool
+}
+
+async fn assert_guard(writer: Writer) {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let application = format!("mnesis-guard-{}-{writer:?}", std::process::id());
+    let options: PgConnectOptions = url.parse().unwrap();
+    let tagged = options.application_name(&application);
+    let pool = session(tagged.clone(), "pg_catalog,mnesis").await;
+    PostgresStore::migrate(&pool).await.unwrap();
+    let store = PostgresStore::from_pool(pool.clone()).await.unwrap();
+    let writer_pool = session(tagged, "mnesis,pg_catalog").await;
+    let append_store = PostgresStore::from_pool(writer_pool).await.unwrap();
+    let id: String = sqlx::query_scalar("SELECT pg_catalog.gen_random_uuid()::text")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let stream = StreamKey::from_bytes(id);
+    let change = store.transfer_authority(&stream, None).await.unwrap();
+    assert_eq!(change, AuthorityChange::Advanced(NonZeroU64::MIN));
+
+    let mut pin = pool.begin().await.unwrap();
+    // Share allows the initial receipt lookup, and blocks the later INSERT.
+    sqlx::query("LOCK TABLE mnesis.commands IN SHARE MODE")
+        .execute(&mut *pin)
+        .await
+        .unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
+        .fetch_one(&mut *pin)
+        .await
+        .unwrap();
+    let command = store.commit_command(
+        &stream,
+        CommandWrite {
+            epoch: NonZeroU64::MIN,
+            expected: None,
+            events: None,
+            recording: Recording::Record {
+                key: CommandKey {
+                    id: [2; 32],
+                    fingerprint: [3; 32],
+                },
+                outcome: CommandOutcome {
+                    schema: SchemaVersion::INITIAL,
+                    payload: Payload::from_bytes(Bytes::new()).unwrap(),
+                },
+            },
+        },
+    );
+    tokio::pin!(command);
+    let blocked = tokio::select! {
+        pid = waiter(&pool, holder, "relation") => Some(pid),
+        _ = &mut command => None,
+    }
+    .expect("command must retain its guard while recording");
+
+    let append = writer.append(&append_store, &stream);
+    tokio::pin!(append);
+    let waiting = tokio::select! {
+        _ = waiter(&pool, blocked, "advisory") => true,
+        () = &mut append => false,
+    };
+    assert!(
+        waiting,
+        "append bypassed the stream guard held by the command"
+    );
+    pin.rollback().await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        let (recorded, ()) = tokio::join!(&mut command, &mut append);
+        assert!(matches!(recorded.unwrap(), CommandCommit::Committed(receipt) if receipt.version.is_none() && receipt.position.is_none()));
+    }).await.expect("both writes complete after release");
+}
+
+#[tokio::test]
+async fn raw_append_waits_for_the_eventless_command_to_record() {
+    Box::pin(assert_guard(Writer::Raw)).await;
+}
+
+#[cfg(feature = "import")]
+#[tokio::test]
+async fn atomic_append_waits_for_the_command_on_its_second_target() {
+    Box::pin(assert_guard(Writer::Atomic)).await;
+}

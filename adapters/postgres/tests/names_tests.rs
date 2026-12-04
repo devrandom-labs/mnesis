@@ -40,7 +40,7 @@ async fn fixture_with_limits(limits: Limits) -> Option<(PostgresStore, PgPool, P
         .await
         .unwrap();
     PostgresStore::migrate(&admin).await.unwrap();
-    sqlx::raw_sql("TRUNCATE mnesis.events, mnesis.snapshots, mnesis.checkpoints, mnesis.keys RESTART IDENTITY")
+    sqlx::raw_sql("TRUNCATE mnesis.events, mnesis.snapshots, mnesis.checkpoints, mnesis.commands, mnesis.authorities, mnesis.keys RESTART IDENTITY")
         .execute(&admin).await.unwrap();
     let pool = PgPoolOptions::new()
         .max_connections(2)

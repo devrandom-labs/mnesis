@@ -64,13 +64,70 @@ impl Storage {
             .write_tx()
             .durability(Some(self.durability.persist_mode()))
     }
+
+    /// Stage the checked stream append in the caller's transaction. Both an
+    /// ordinary append and a recorded command use these exact rows and receipt.
+    pub(crate) fn stage_append(
+        &self,
+        tx: &mut fjall::SingleWriterWriteTx<'_>,
+        id: &StreamKey,
+        expected_version: Option<Version>,
+        prepared: plan::PreparedRun<'_>,
+    ) -> Result<GlobalSeq, AppendError<FjallError>> {
+        let current_version = self
+            .partitions
+            .read_version(tx, id)
+            .map_err(AppendError::Store)?;
+        // Kernel-owned contract: optimistic concurrency + strict-sequential
+        // versions, shared by every adapter (see `mnesis_store::store`).
+        mnesis_store::store::validate_append_versions(
+            current_version,
+            expected_version,
+            prepared.envelopes,
+            id,
+        )
+        .map_err(|e| fjall_validation_err(id, &e))?;
+
+        // Read the current store-global sequence counter (monotonic, shared
+        // across all streams). Absent key = no events appended yet.
+        let current_global = self
+            .partitions
+            .read_global(tx, id)
+            .map_err(AppendError::Store)?;
+
+        // Pure plan: encode/stage every event with a running GlobalSeq (the
+        // version sequence was just validated by the kernel contract above). The
+        // entire write body lives in `plan::plan_prepared_run`, unit-tested with no fjall
+        // (mirrors postgres `narrow_inserts`) — the same core the atomic-append
+        // path stages with.
+        let planned = plan::plan_prepared_run(current_version, current_global, id, prepared)
+            .map_err(|e| append_plan_err(id, &e))?;
+
+        // Stage each event into both indexes via the one dual-write site, then
+        // advance both counters — all in the same transaction so they commit
+        // together. `PendingBatch` is non-empty by construction, so `plan_run`
+        // staged at least one event and `ending_global` is the position it
+        // assigned to the run's last event.
+        for row in &planned.rows {
+            self.partitions.stage_event(tx, row);
+        }
+        self.partitions.set_global(tx, planned.ending_global);
+        self.partitions
+            .set_version(tx, id.as_ref(), planned.new_version);
+
+        GlobalSeq::new(planned.ending_global).ok_or_else(|| {
+            AppendError::Store(FjallError::CorruptMeta {
+                stream_id: ErrorId::from_display(id),
+            })
+        })
+    }
 }
 
 /// Map a neutral [`plan::PlanError`] into the single-stream [`AppendError`]
 /// domain. A version-sequence overflow becomes a `Store(VersionOverflow)`, NOT
 /// a `Conflict` — overflow is not a retry-eligible concurrency conflict (rule
 /// 3), and this matches the atomic-append path's handling.
-fn append_plan_err(id: &StreamKey, e: &plan::PlanError) -> AppendError<FjallError> {
+pub fn append_plan_err(id: &StreamKey, e: &plan::PlanError) -> AppendError<FjallError> {
     match *e {
         plan::PlanError::VersionOverflow => AppendError::Store(FjallError::VersionOverflow),
         plan::PlanError::GlobalSeqOverflow => AppendError::Store(FjallError::GlobalSeqOverflow),
@@ -124,46 +181,7 @@ impl RawEventStore for Storage {
 
         let mut tx = self.write_tx();
 
-        let current_version = self
-            .partitions
-            .read_version(&tx, id)
-            .map_err(AppendError::Store)?;
-        // Kernel-owned contract: optimistic concurrency + strict-sequential
-        // versions, shared by every adapter (see `mnesis_store::store`).
-        mnesis_store::store::validate_append_versions(
-            current_version,
-            expected_version,
-            envelopes,
-            id,
-        )
-        .map_err(|e| fjall_validation_err(id, &e))?;
-
-        // Read the current store-global sequence counter (monotonic, shared
-        // across all streams). Absent key = no events appended yet.
-        let current_global = self
-            .partitions
-            .read_global(&tx, id)
-            .map_err(AppendError::Store)?;
-
-        // Pure plan: encode/stage every event with a running GlobalSeq (the
-        // version sequence was just validated by the kernel contract above). The
-        // entire write body lives in `plan::plan_prepared_run`, unit-tested with no fjall
-        // (mirrors postgres `narrow_inserts`) — the same core the atomic-append
-        // path stages with.
-        let planned = plan::plan_prepared_run(current_version, current_global, id, prepared)
-            .map_err(|e| append_plan_err(id, &e))?;
-
-        // Stage each event into both indexes via the one dual-write site, then
-        // advance both counters — all in the same transaction so they commit
-        // together. `PendingBatch` is non-empty by construction, so `plan_run`
-        // staged at least one event and `ending_global` is the position it
-        // assigned to the run's last event.
-        for row in &planned.rows {
-            self.partitions.stage_event(&mut tx, row);
-        }
-        self.partitions.set_global(&mut tx, planned.ending_global);
-        self.partitions
-            .set_version(&mut tx, id_bytes, planned.new_version);
+        let position = self.stage_append(&mut tx, id, expected_version, prepared)?;
 
         // Atomic cross-partition commit.
         tx.commit()
@@ -174,20 +192,7 @@ impl RawEventStore for Storage {
         // store-wide `$all` generation (a per-stream commit is an `$all` event).
         self.notifiers.wake(id_bytes);
 
-        // The position assigned to the run's LAST event — the read-your-writes
-        // token (#330). `plan_run` returns `ending_global` as the last value it
-        // stamped (not the next free one), and the batch is non-empty, so this
-        // is always a position this transaction actually committed.
-        // Defensively-unreachable arm, kept typed rather than unwrapped (the
-        // pattern `plan_run` already uses): `ending_global` is
-        // `current_global + rows.len()` with a non-empty batch, so it is `>= 1`.
-        // A zero here could only mean the `global` partition's counter is not
-        // sane, which is corrupt metadata — not an overflow (rule 3).
-        GlobalSeq::new(planned.ending_global).ok_or_else(|| {
-            AppendError::Store(FjallError::CorruptMeta {
-                stream_id: ErrorId::from_display(id),
-            })
-        })
+        Ok(position)
     }
 
     async fn read_stream(
@@ -390,7 +395,7 @@ mod atomic_append_impl {
         fn write_atomic_runs(
             &self,
             tx: &mut Tx<'_>,
-            prepared: Vec<(&PlannedAppend, plan::PreparedRun)>,
+            prepared: Vec<(&PlannedAppend, plan::PreparedRun<'_>)>,
         ) -> Result<GlobalSeq, AtomicAppendError<FjallError>> {
             let start_global = self
                 .partitions

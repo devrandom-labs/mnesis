@@ -42,6 +42,12 @@ async fn validate(connection: &mut PgConnection) -> Result<History, PostgresErro
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await
         .map_err(PostgresError::Sqlx)?;
+    // Catalog validation compares native relation and constraint identities.
+    // Scope operator and type resolution to PostgreSQL for this read-only view.
+    sqlx::query("SET LOCAL search_path TO pg_catalog")
+        .execute(&mut *view)
+        .await
+        .map_err(PostgresError::Sqlx)?;
     let history = validate_current(&mut view).await?;
     view.rollback().await.map_err(PostgresError::Sqlx)?;
     Ok(history)
@@ -110,6 +116,15 @@ async fn validate_current(connection: &mut PgConnection) -> Result<History, Post
     if !checkpoints {
         return Err(incompatible(
             "checkpoint columns, bounds, logging, primary key or identity reference differ",
+        ));
+    }
+    let inbox: bool = sqlx::query_scalar(include_str!("inbox.sql"))
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(PostgresError::Sqlx)?;
+    if !inbox {
+        return Err(incompatible(
+            "command outcome or authority storage differs from the required schema",
         ));
     }
     history::load(connection).await

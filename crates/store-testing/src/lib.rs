@@ -378,6 +378,7 @@
     reason = "test harness — every check panics on failure"
 )]
 pub mod boundary;
+pub mod inbox;
 pub mod lifecycle;
 pub mod linearizability;
 pub mod row;
@@ -669,6 +670,26 @@ macro_rules! conformance_lifecycle {
                 }
                 $crate::lifecycle::check_reopen_subscription_catches_up(&$open, &$reopen).await;
             }
+        }
+    };
+}
+
+/// Run the command inbox contract against a fresh backend per case. Each
+/// factory returns the store and a guard that keeps its resources alive.
+#[macro_export]
+macro_rules! conformance_command_inbox {
+    (factory: $factory:expr $(,)?) => {
+        $crate::conformance_command_inbox! { factory: $factory, skip_unless: || true }
+    };
+    (factory: $factory:expr, skip_unless: $skip:expr $(,)?) => {
+        mod conformance_command_inbox {
+            #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
+            use super::*;
+            $crate::__conformance_case!(inbox, stale_owner, $factory, $skip);
+            $crate::__conformance_case!(inbox, recover_original, $factory, $skip);
+            $crate::__conformance_case!(multi_thread: inbox, concurrent_duplicates, $factory, $skip);
+            $crate::__conformance_case!(multi_thread: inbox, transfer_race, $factory, $skip);
+            $crate::__conformance_case!(inbox, eventless_and_unrecorded, $factory, $skip);
         }
     };
 }

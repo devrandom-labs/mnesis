@@ -31,11 +31,16 @@ async fn open_fresh() -> (PostgresStore, ()) {
     let store = PostgresStore::from_pool(pool.clone())
         .await
         .expect("from_pool");
-    sqlx::query("TRUNCATE mnesis.events RESTART IDENTITY")
+    sqlx::query("TRUNCATE mnesis.commands, mnesis.authorities, mnesis.events RESTART IDENTITY")
         .execute(&pool)
         .await
         .expect("truncate events");
     (store, ())
+}
+
+mnesis_store_testing::conformance_command_inbox! {
+    factory: open_fresh,
+    skip_unless: have_db,
 }
 
 // Optional atomic laws live in atomic_tests.rs with the import feature.

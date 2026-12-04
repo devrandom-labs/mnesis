@@ -476,7 +476,7 @@ async fn physical_operator_drill_restarts_the_saved_projection_and_advances() {
             .unwrap();
     assert_eq!(
         metadata.iter().map(|row| row.0).collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5]
+        [1, 2, 3, 4, 5, 6]
     );
     drop(raw);
     pool.close().await;

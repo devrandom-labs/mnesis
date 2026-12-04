@@ -16,6 +16,8 @@ use crate::error::FjallError;
 use crate::plan::StagedRow;
 use crate::wire_key::{decode_stream_version, encode_stream_version};
 
+mod inbox;
+
 mod sealed {
     pub trait Sealed {}
 }

@@ -106,6 +106,7 @@ pub mod execute;
 pub mod export;
 #[cfg(feature = "import")]
 pub mod import;
+pub mod inbox;
 pub mod metadata;
 #[cfg(feature = "projection")]
 pub mod projection;

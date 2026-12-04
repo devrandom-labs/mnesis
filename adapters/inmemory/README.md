@@ -2,6 +2,8 @@
 
 In-memory event-store adapter for [Mnesis](https://github.com/devrandom-labs/mnesis) — a full `RawEventStore + WakeSource + SnapshotStore` (plus `StreamLister`/`ConsistentExporter`/`AtomicAppend` behind `export`/`import`) backed by ordinary maps. Ideal for tests, examples, and prototyping where persistence isn't needed.
 
+`CommandInbox` shares the event store's commit lock. A recorded command keeps its outcome and original receipt across ownership transfers for the lifetime of that store instance. Opening a new in-memory store starts with empty streams, epochs and receipts. Event exports contain only event histories.
+
 It is also `mnesis-store`'s own test fixture (via a path-only dev-dependency), so it tracks the store contract exactly.
 
 ## Quickstart

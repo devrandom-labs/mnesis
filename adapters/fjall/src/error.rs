@@ -74,6 +74,14 @@ pub enum FjallError {
     #[error("state payload too large: {payload} bytes plus {header}-byte header")]
     StateTooLarge { payload: usize, header: usize },
 
+    /// No new persistent command namespace can be assigned.
+    #[error("command stream namespaces exhausted")]
+    CommandScopeExhausted,
+
+    /// A stored command outcome violates the portable value contract.
+    #[error("invalid stored command outcome: {0}")]
+    CommandOutcome(#[source] mnesis_store::value::ValueError),
+
     /// Fjall I/O or internal database error.
     #[error("fjall error: {0}")]
     Io(#[from] fjall::Error),

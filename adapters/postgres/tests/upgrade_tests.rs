@@ -12,6 +12,7 @@ use mnesis_postgres::{PgAllPos, PostgresError, PostgresStore};
 #[cfg(feature = "projection")]
 use mnesis_store::checkpoint::{CheckpointHydrated, CheckpointStore};
 use mnesis_store::envelope::pending_envelope;
+use mnesis_store::inbox::{AuthorityChange, CommandCommit, CommandInbox, CommandWrite, Recording};
 use mnesis_store::{PendingBatch, RawEventStore, StreamKey};
 use sqlx::PgPool;
 use sqlx::migrate::{MigrateError, Migrator};
@@ -490,4 +491,59 @@ async fn foreign_public_view_is_rejected_without_replacement() {
         .await
         .unwrap();
     PostgresStore::migrate(&pool).await.unwrap();
+}
+
+/// A populated V5 event keeps the same position when its stream acquires an
+/// owner and starts recording command outcomes under V6.
+#[tokio::test]
+async fn version_five_stream_acquires_authority_at_its_existing_head() {
+    let Some(pool) = previous(5).await else {
+        return;
+    };
+    let id = StreamKey::from_slice(b"prior-history");
+    let number: i64 =
+        sqlx::query_scalar("INSERT INTO mnesis.keys(value) VALUES($1) RETURNING number")
+            .bind(id.as_bytes())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (sequence, transaction): (i64, String) = sqlx::query_as(
+        "INSERT INTO mnesis.events(stream_id,version,event_type,schema_version,payload) \
+         VALUES($1,1,'Original',1,'before') RETURNING global_seq,txid::text",
+    )
+    .bind(number)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    PostgresStore::migrate(&pool).await.unwrap();
+    let store = PostgresStore::from_pool(pool).await.unwrap();
+    let epoch = std::num::NonZeroU64::MIN;
+    assert_eq!(
+        store.transfer_authority(&id, None).await.unwrap(),
+        AuthorityChange::Advanced(epoch)
+    );
+    let mut all = store.read_all(None).await.unwrap();
+    let (position, origin, event) = all.try_next().await.unwrap().unwrap();
+    assert_eq!(
+        position,
+        PgAllPos::new(
+            store.history(),
+            transaction.parse().unwrap(),
+            u64::try_from(sequence).unwrap()
+        )
+    );
+    assert_eq!(origin, id);
+    assert_eq!(event.payload(), b"before");
+    let command = CommandWrite {
+        epoch,
+        expected: Some(Version::INITIAL),
+        events: None,
+        recording: Recording::Omit,
+    };
+    let CommandCommit::Committed(result) = store.commit_command(&id, command).await.unwrap() else {
+        panic!("upgraded head must accept command")
+    };
+    assert_eq!(result.version, Some(Version::INITIAL));
+    assert_eq!(result.position, None);
+    assert!(all.try_next().await.unwrap().is_none());
 }

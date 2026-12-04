@@ -32,6 +32,8 @@ use crate::{History, Limits, durability};
 #[cfg(feature = "import")]
 mod atomic;
 
+mod inbox;
+
 #[cfg(feature = "snapshot")]
 mod snapshot;
 
@@ -335,8 +337,8 @@ async fn insert_one(
     let returned: Result<(i64, String), sqlx::Error> = sqlx::query_as(
         "INSERT INTO mnesis.events \
          (stream_id, version, event_type, schema_version, payload, metadata) \
-         VALUES ($1, $2::text::numeric, $3, $4, $5, $6) \
-         RETURNING global_seq, txid::text",
+         VALUES ($1, $2::pg_catalog.text::pg_catalog.numeric, $3, $4, $5, $6) \
+         RETURNING global_seq, txid::pg_catalog.text",
     )
     .bind(number)
     .bind(row.version().as_u64().to_string())
@@ -506,7 +508,7 @@ async fn read_head(
     id: &StreamKey,
 ) -> Result<Option<(i64, Option<String>)>, PostgresError> {
     sqlx::query_as(
-        "SELECT number, (SELECT pg_catalog.max(version)::text FROM mnesis.events \
+        "SELECT number, (SELECT pg_catalog.max(version)::pg_catalog.text FROM mnesis.events \
          WHERE stream_id OPERATOR(pg_catalog.=) number) \
          FROM mnesis.keys WHERE value OPERATOR(pg_catalog.=) $1",
     )
@@ -553,6 +555,34 @@ fn is_stream_conflict(e: &sqlx::Error) -> bool {
 // ---------------------------------------------------------------------------
 
 impl PostgresStore {
+    /// Validate and insert a whole batch in the caller's transaction. The
+    /// returned position comes from the last event insert.
+    async fn append_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        id: &StreamKey,
+        expected_version: Option<Version>,
+        envelopes: PendingBatch<'_>,
+    ) -> Result<PgAllPos, AppendError<PostgresError>> {
+        let head = read_head(tx, id).await.map_err(AppendError::Store)?;
+        let current = head_version(head.as_ref(), id)
+            .map_err(AppendError::Store)?
+            .map_or(0, Version::as_u64);
+        // Validate the complete run before the first write.
+        mnesis_store::store::validate_append_versions(current, expected_version, envelopes, id)
+            .map_err(|e| postgres_validation_err(id, &e))?;
+        let number = match head {
+            Some((number, _)) => number,
+            None => create_key(tx, id).await.map_err(AppendError::Store)?,
+        };
+
+        let assigned = insert_run(tx, id, number, envelopes)
+            .await
+            .map_err(|error| append_error(id, expected_version, error))?;
+
+        Ok(PgAllPos::new(self.history(), assigned.0, assigned.1))
+    }
+
     /// Fire `pg_notify('mnesis_events', <hex stream id>)` after a durable
     /// commit. Best-effort — a failed `NOTIFY` must not fail an already-durable
     /// append (the catch-up scan will still pick the event up on the next poll).
@@ -642,27 +672,17 @@ impl RawEventStore for PostgresStore {
         // not drop it without raising the isolation level here.
         let mut tx = self.pool().begin().await.map_err(store_err)?;
 
-        let head = read_head(&mut tx, id).await.map_err(AppendError::Store)?;
-        let current = head_version(head.as_ref(), id)
-            .map_err(AppendError::Store)?
-            .map_or(0, Version::as_u64);
-        // Validate the complete run before the first write.
-        mnesis_store::store::validate_append_versions(current, expected_version, envelopes, id)
-            .map_err(|e| postgres_validation_err(id, &e))?;
-        let number = match head {
-            Some((number, _)) => number,
-            None => create_key(&mut tx, id).await.map_err(AppendError::Store)?,
-        };
-
-        let assigned = insert_run(&mut tx, id, number, envelopes)
+        inbox::share(&mut tx, id)
             .await
-            .map_err(|error| append_error(id, expected_version, error))?;
-
+            .map_err(AppendError::Store)?;
+        let position = self
+            .append_in(&mut tx, id, expected_version, envelopes)
+            .await?;
         durability::commit(tx).await.map_err(AppendError::Store)?;
 
         // Wake AFTER durable commit (WakeSource contract: wake post-commit).
         self.notify_committed(id.as_bytes()).await;
-        Ok(PgAllPos::new(self.history(), assigned.0, assigned.1))
+        Ok(position)
     }
 
     #[cfg_attr(

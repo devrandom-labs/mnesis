@@ -20,18 +20,19 @@ mod projection;
 mod sections;
 
 #[cfg(feature = "import")]
-use futures::{FutureExt, TryStreamExt};
+use futures::FutureExt;
+use futures::TryStreamExt;
 use std::future::pending;
 use std::io::{self, Write, stderr};
 #[cfg(any(feature = "snapshot", feature = "projection"))]
 use std::num::NonZeroU32;
-#[cfg(feature = "projection")]
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::str::FromStr;
 use std::time::Duration;
 
+use bytes::Bytes;
 use mnesis::Version;
 #[cfg(feature = "projection")]
 use mnesis_postgres::PgAllPos;
@@ -43,13 +44,17 @@ use mnesis_store::checkpoint::{
     CheckpointError, CheckpointHydrated, CheckpointMode, CheckpointStore, CheckpointWrite,
 };
 use mnesis_store::envelope::{PendingBatch, PendingEnvelope, pending_envelope};
+use mnesis_store::inbox::{
+    AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome,
+    CommandReceipt, CommandWrite, Recording,
+};
 #[cfg(feature = "projection")]
 use mnesis_store::state::AfterEventTypes;
 #[cfg(any(feature = "snapshot", feature = "projection"))]
 use mnesis_store::state::{CodecSnapshotStore, CodecSnapshotStoreError};
 #[cfg(feature = "snapshot")]
 use mnesis_store::state::{Hydrated, SnapshotStore};
-use mnesis_store::{AppendError, RawEventStore, StreamKey};
+use mnesis_store::{AppendError, Payload, RawEventStore, SchemaVersion, StreamKey};
 #[cfg(feature = "projection")]
 use mnesis_store::{Projection, ProjectionError, ProjectionStateError};
 use sqlx::PgPool;
@@ -738,7 +743,7 @@ async fn fixture() -> Option<(Proxy, PostgresStore, PgPool)> {
     sqlx::raw_sql("DROP TRIGGER IF EXISTS ssi_read ON mnesis.events; DROP TRIGGER IF EXISTS foreign_unique ON mnesis.events; DROP FUNCTION IF EXISTS mnesis.ssi_read(); DROP FUNCTION IF EXISTS mnesis.foreign_unique(); DROP SCHEMA IF EXISTS mnesis_foreign CASCADE")
         .execute(&control).await.unwrap();
     let setup = PostgresStore::from_pool(control.clone()).await.unwrap();
-    sqlx::query("TRUNCATE mnesis.events, mnesis.snapshots, mnesis.checkpoints RESTART IDENTITY")
+    sqlx::query("TRUNCATE mnesis.commands, mnesis.authorities, mnesis.events, mnesis.snapshots, mnesis.checkpoints RESTART IDENTITY")
         .execute(&control)
         .await
         .unwrap();
@@ -859,6 +864,84 @@ async fn lost_commit_acknowledgement_still_leaves_the_whole_batch_durable() {
         result,
         Err(AppendError::Store(PostgresError::CommitUnknown(sqlx::Error::Io(ref cause)))) if cause.kind() == io::ErrorKind::UnexpectedEof
     ));
+}
+
+#[tokio::test]
+async fn lost_command_commit_ack_recovers_original_outcome_and_receipt() {
+    let Some((mut proxy, store, control)) = fixture().await else {
+        return;
+    };
+    let stream = StreamKey::from_bytes("lost-command-commit");
+    let epoch = NonZeroU64::MIN;
+    let authority = store.transfer_authority(&stream, None).await.unwrap();
+    assert_eq!(authority, AuthorityChange::Advanced(epoch));
+
+    let key = CommandKey {
+        id: [5; 32],
+        fingerprint: [9; 32],
+    };
+    let rows = events();
+    let outcome = CommandOutcome {
+        schema: SchemaVersion::from_u32(7).unwrap(),
+        payload: Payload::from_bytes(Bytes::from_static(b"recorded outcome")).unwrap(),
+    };
+    let write = |result| CommandWrite {
+        epoch,
+        expected: None,
+        events: Some(PendingBatch::of(&rows[0])),
+        recording: Recording::Record {
+            key,
+            outcome: result,
+        },
+    };
+    proxy.fault.send_replace(Fault::DropCommit);
+    let result = store.commit_command(&stream, write(outcome.clone())).await;
+    proxy.observed(Observation::Committed).await;
+    assert!(
+        matches!(result, Err(AppendError::Store(PostgresError::CommitUnknown(sqlx::Error::Io(ref cause))))
+        if cause.kind() == io::ErrorKind::UnexpectedEof)
+    );
+    drop(store);
+    drop(proxy);
+
+    let recovered = PostgresStore::from_pool(control.clone()).await.unwrap();
+    let events: Vec<_> = recovered
+        .read_all(None)
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let [(position, owner, event)] = events.as_slice() else {
+        panic!("one committed event required")
+    };
+    assert_eq!(owner, &stream);
+    assert_eq!(event.version(), Version::INITIAL);
+    let receipt = CommandReceipt {
+        version: Some(event.version()),
+        position: Some(*position),
+    };
+    let CommandLookup::Recorded(record) = recovered.lookup_command(&stream, key).await.unwrap()
+    else {
+        panic!("committed command must be recoverable")
+    };
+    assert_eq!(record.receipt, receipt);
+    assert!(record.outcome == outcome);
+
+    let replacement = CommandOutcome {
+        schema: SchemaVersion::INITIAL,
+        payload: Payload::from_bytes(Bytes::from_static(b"replacement")).unwrap(),
+    };
+    let retry = recovered
+        .commit_command(&stream, write(replacement))
+        .await
+        .unwrap();
+    let CommandCommit::Replayed(replayed) = retry else {
+        panic!("retry must replay the first commit")
+    };
+    assert_eq!(replayed.receipt, receipt);
+    assert!(replayed.outcome == outcome);
+    assert_eq!(count(&control).await, 1);
 }
 
 #[tokio::test]
