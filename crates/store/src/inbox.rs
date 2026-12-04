@@ -1,0 +1,155 @@
+//! Store-level command receipts and ownership of a single stream.
+//!
+//! Scope command IDs to a stream (including its tenant namespace). An ID is
+//! opaque. Its fingerprint must cover the canonical command identity, payload
+//! and meaning, independently of the caller's current epoch or retry attempt.
+//! Keep recorded outcomes for the lifetime of the stream. There is no expiry or
+//! reuse of IDs. Outcome bytes have an explicit schema version and may contain
+//! private application data. Authorize callers before exposing these methods.
+
+use core::future::Future;
+use core::num::NonZeroU64;
+
+use crate::{AppendError, Payload, PendingBatch, RawEventStore, SchemaVersion, StreamKey, Version};
+
+/// Caller-supplied stable identity and fingerprint. Storage keys use the ID
+/// alone, within the stream. A different fingerprint is a distinct refusal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CommandKey {
+    /// Opaque 32-byte command identifier.
+    pub id: [u8; 32],
+    /// Caller-supplied 32-byte digest of the command.
+    pub fingerprint: [u8; 32],
+}
+
+/// Versioned application result, including encoded no-ops and rejections.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CommandOutcome {
+    /// Selects the application's decoder.
+    pub schema: SchemaVersion,
+    /// Opaque bytes, bounded by the store's normal payload limit.
+    pub payload: Payload,
+}
+
+/// What the caller wants retained after the commit.
+#[derive(Clone)]
+pub enum Recording {
+    /// Fence the write without retaining a command ID or outcome.
+    Omit,
+    /// Atomically retain this result and its original store receipt.
+    Record { key: CommandKey, outcome: CommandOutcome },
+}
+
+/// All changes proposed by one command to one stream.
+pub struct CommandWrite<'a> {
+    /// Epoch granted by a successful ownership transfer.
+    pub epoch: NonZeroU64,
+    /// Observed stream version, including for an eventless decision.
+    pub expected: Option<Version>,
+    /// Events to append, or none for a no-op or rejection.
+    pub events: Option<PendingBatch<'a>>,
+    /// Recovery policy for this command.
+    pub recording: Recording,
+}
+
+/// The stream version after the operation and the position stamped by its
+/// last event. An eventless operation has no position, even on a nonempty stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandReceipt<P> {
+    /// Version observed or committed.
+    pub version: Option<Version>,
+    /// Original append position, if any.
+    pub position: Option<P>,
+}
+
+/// The original durable result of a recorded command.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecordedCommand<P> {
+    /// Application result as originally recorded.
+    pub outcome: CommandOutcome,
+    /// Store receipt as originally returned.
+    pub receipt: CommandReceipt<P>,
+}
+
+/// Result of one point lookup by stream and command ID.
+pub enum CommandLookup<P> {
+    /// No record was present at the instant of lookup. An overlapping request
+    /// could still commit. An unrecorded command leaves no evidence here.
+    Missing,
+    /// ID and fingerprint match the retained command.
+    Recorded(RecordedCommand<P>),
+    /// ID exists under a different fingerprint. Never expose its outcome.
+    FingerprintMismatch,
+}
+
+/// Outcome of the atomic attempt, distinguished from an adapter I/O failure.
+pub enum CommandCommit<P> {
+    /// This attempt committed.
+    Committed(CommandReceipt<P>),
+    /// An earlier attempt already committed this exact command.
+    Replayed(RecordedCommand<P>),
+    /// The recorded ID names another command.
+    FingerprintMismatch,
+    /// No new effects were committed under the submitted epoch.
+    StaleAuthority { current: Option<NonZeroU64> },
+}
+
+/// Result of advancing a stream's authority by one epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorityChange {
+    /// The new epoch was installed.
+    Advanced(NonZeroU64),
+    /// Another owner already advanced the epoch.
+    Mismatch { current: Option<NonZeroU64> },
+    /// All epochs have been used. Never wrap back to a valid old epoch.
+    Exhausted,
+}
+
+impl AuthorityChange {
+    /// Decide a guarded transfer inside the adapter's write transaction.
+    #[must_use]
+    pub fn compare(current: Option<NonZeroU64>, expected: Option<NonZeroU64>) -> Self {
+        if current != expected {
+            return Self::Mismatch { current };
+        }
+        match current {
+            None => Self::Advanced(NonZeroU64::MIN),
+            Some(epoch) => epoch.checked_add(1).map_or(Self::Exhausted, Self::Advanced),
+        }
+    }
+}
+
+/// Optional atomic command capability. Implement only if the backend can
+/// serialize ownership transfer, stream version checks, appends and recording.
+/// Consumers requiring fencing must route all guarded commands through this
+/// trait. An unrestricted raw append has no caller epoch.
+///
+/// For a recorded request, check for an existing record first. Returning an
+/// exact replay is a read, even after a transfer. For an unseen ID or omitted
+/// recording, require the current epoch and expected stream version. Commit
+/// events and any outcome together. A refused write leaves neither behind.
+/// Lost acknowledgement is uncertain. A recorded command can be resolved by
+/// lookup or retried with the exact key without appending twice.
+pub trait CommandInbox: RawEventStore {
+    /// Compare and advance authority atomically. A new stream starts at one.
+    fn transfer_authority(
+        &self,
+        stream: &StreamKey,
+        expected: Option<NonZeroU64>,
+    ) -> impl Future<Output = Result<AuthorityChange, Self::Error>> + Send;
+
+    /// Read one original result without scanning events or consulting the epoch.
+    fn lookup_command(
+        &self,
+        stream: &StreamKey,
+        key: CommandKey,
+    ) -> impl Future<Output = Result<CommandLookup<Self::AllPosition>, Self::Error>> + Send;
+
+    /// Commit one command. A stream/version mismatch uses the ordinary
+    /// optimistic append conflict, including for eventless decisions.
+    fn commit_command(
+        &self,
+        stream: &StreamKey,
+        write: CommandWrite<'_>,
+    ) -> impl Future<Output = Result<CommandCommit<Self::AllPosition>, AppendError<Self::Error>>> + Send;
+}
