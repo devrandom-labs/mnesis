@@ -18,7 +18,10 @@ SELECT
     AND EXISTS (SELECT FROM pg_catalog.pg_constraint c
                 JOIN pg_catalog.pg_index i ON i.indexrelid = c.conindid, relation
                 WHERE c.conrelid = id AND c.contype = 'p' AND c.conkey = ARRAY[1]::smallint[]
-                AND c.convalidated AND NOT c.condeferrable AND i.indisvalid AND i.indisready)
+                AND c.convalidated AND NOT c.condeferrable AND i.indisvalid AND i.indisready
+                AND NOT EXISTS (SELECT FROM pg_catalog.pg_index extra
+                                WHERE extra.indrelid = id AND extra.indisunique
+                                AND extra.indexrelid <> c.conindid))
     AND EXISTS (SELECT FROM pg_catalog.pg_constraint, relation
                 WHERE conrelid = id AND contype = 'f'
                 AND conkey = ARRAY[1]::smallint[] AND confkey = ARRAY[1]::smallint[]

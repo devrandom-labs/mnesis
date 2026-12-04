@@ -8,11 +8,13 @@ use crate::store::PostgresStore;
 
 impl PostgresStore {
     /// Install or upgrade the owned schema using an administrative pool.
-    /// Stop old writers before adopting an unversioned database. Runtime open
+    /// Stop old clients before upgrading. Runtime open
     /// validates the installed schema without requiring DDL permissions.
     ///
     /// # Errors
-    /// Returns typed migration, database or schema errors without resetting data.
+    /// Earlier migration steps can commit before a later step fails. Schema 7
+    /// is validated before its commit. On [`PostgresError::CommitUnknown`] or
+    /// cancellation, check the installed schema and migration records before retrying.
     pub async fn migrate(pool: &PgPool) -> Result<(), PostgresError> {
         schema::migrate(pool).await
     }

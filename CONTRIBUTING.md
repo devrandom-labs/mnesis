@@ -48,6 +48,17 @@ Property-based tests (proptest) are included and may take longer on first run.
 
 Releases are automated via [release-plz](https://release-plz.ieni.dev/). When PRs merge to `main`, release-plz creates a release PR with version bumps and changelogs. Merging the release PR publishes to crates.io and creates GitHub releases.
 
+The inbox policy change (#426) targets the aligned **0.7.0** release. Use
+`feat(store)!: add guarded inbox policy` for the squash subject and include
+this footer in its commit message:
+
+```text
+BREAKING CHANGE: PostgreSQL requires schema 7 and Fjall requires layout 3.
+```
+
+Carry the [PostgreSQL rollout](adapters/postgres/README.md#stream-policy) and
+[Fjall upgrade](adapters/fjall/README.md#msrv--stability) into the release notes.
+
 ## License
 
 By contributing you agree that your contributions will be licensed under MIT OR Apache-2.0, at your choice.

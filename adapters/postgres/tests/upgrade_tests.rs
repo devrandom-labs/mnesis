@@ -185,6 +185,144 @@ async fn assert_policy_upgrade(
     assert_eq!(policy.value.as_slice(), b"new policy");
 }
 
+#[tokio::test]
+async fn migration_seven_rejects_command_key_drift_before_installing_policy() {
+    let Some(pool) = previous(6).await else {
+        return;
+    };
+    let id = StreamKey::from_bytes("schema-six-drift");
+    let key = CommandKey {
+        id: [2; 32],
+        fingerprint: [3; 32],
+    };
+    let (_, txid, sequence) = populate_policy_predecessor(&pool, &id, key).await;
+    let checksums =
+        "SELECT version, success, checksum FROM mnesis._sqlx_migrations ORDER BY version";
+    let before: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    sqlx::query("ALTER TABLE mnesis.commands DROP CONSTRAINT commands_pkey")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let failed = PostgresStore::migrate(&pool).await;
+    let after: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    let policy_table: bool =
+        sqlx::query_scalar("SELECT pg_catalog.to_regclass('mnesis.inbox_policies') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let versions: Vec<_> = after.iter().map(|row| row.0).collect();
+    assert!(
+        matches!(failed, Err(PostgresError::Schema { .. })),
+        "{failed:?}"
+    );
+    assert!(
+        !policy_table && after == before,
+        "{failed:?} left versions {versions:?}, policy table present: {policy_table}"
+    );
+
+    sqlx::query("ALTER TABLE mnesis.commands ADD PRIMARY KEY (stream, id)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    PostgresStore::migrate(&pool).await.unwrap();
+    assert_policy_upgrade(pool, &id, key, (&txid, sequence)).await;
+}
+
+#[tokio::test]
+async fn migration_seven_rolls_back_failed_final_validation_and_keeps_step_six() {
+    let Some(pool) = previous(5).await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "CREATE FUNCTION mnesis.add_policy_index() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             CREATE UNIQUE INDEX policy_value_uq ON mnesis.inbox_policies (value);
+             RETURN NEW;
+         END;
+         $$;
+         CREATE TRIGGER add_policy_index AFTER INSERT ON mnesis._sqlx_migrations
+         FOR EACH ROW WHEN (NEW.version = 7) EXECUTE FUNCTION mnesis.add_policy_index()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let failed = PostgresStore::migrate(&pool).await;
+    assert!(
+        matches!(failed, Err(PostgresError::Schema { .. })),
+        "{failed:?}"
+    );
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM mnesis._sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(applied, [1, 2, 3, 4, 5, 6]);
+    let tables: (bool, bool) = sqlx::query_as(
+        "SELECT pg_catalog.to_regclass('mnesis.commands') IS NOT NULL, \
+                pg_catalog.to_regclass('mnesis.inbox_policies') IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(tables, (true, false));
+
+    sqlx::query("DROP TRIGGER add_policy_index ON mnesis._sqlx_migrations")
+        .execute(&pool)
+        .await
+        .unwrap();
+    PostgresStore::migrate(&pool).await.unwrap();
+    PostgresStore::from_pool(pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_validation_keeps_ordinary_indexes_and_rejects_extra_uniqueness() {
+    let Some(pool) = previous(7).await else {
+        return;
+    };
+    sqlx::query("CREATE UNIQUE INDEX policy_value_uq ON mnesis.inbox_policies (value)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let first = StreamKey::from_bytes("policy-first");
+    let second = StreamKey::from_bytes("policy-second");
+    let revision = PolicyRevision::new(NonZeroU64::MIN);
+    let value = PolicyValue::from_slice(b"").unwrap();
+    match PostgresStore::from_pool(pool.clone()).await {
+        Err(PostgresError::Schema { .. }) => (),
+        Err(other) => panic!("expected policy schema rejection, got {other:?}"),
+        Ok(store) => {
+            assert_eq!(
+                store
+                    .compare_policy(&first, None, value.clone())
+                    .await
+                    .unwrap(),
+                PolicyChange::Applied(revision)
+            );
+            let result = store.compare_policy(&second, None, value.clone()).await;
+            panic!("startup accepted the extra unique index; second stream CAS: {result:?}");
+        }
+    }
+
+    sqlx::raw_sql("DROP INDEX mnesis.policy_value_uq; CREATE INDEX policy_value_idx ON mnesis.inbox_policies (value)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let store = PostgresStore::from_pool(pool).await.unwrap();
+    for stream in [&first, &second] {
+        assert_eq!(
+            store
+                .compare_policy(stream, None, value.clone())
+                .await
+                .unwrap(),
+            PolicyChange::Applied(revision)
+        );
+    }
+}
+
 #[cfg(feature = "projection")]
 #[tokio::test]
 async fn populated_version_four_history_upgrade_preserves_state_and_rolls_back_collision() {
