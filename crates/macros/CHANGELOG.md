@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/devrandom-labs/mnesis/compare/mnesis-macros-v0.5.3...mnesis-macros-v0.6.0) - 2026-12-04
+
+Released with the matching `mnesis` crate.
+
 ## [0.4.0](https://github.com/devrandom-labs/mnesis/compare/mnesis-macros-v0.3.1...mnesis-macros-v0.4.0) - 2026-10-03
 
 ### Fixed

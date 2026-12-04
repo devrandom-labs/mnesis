@@ -1,8 +1,9 @@
 [workspace]
 git_release_enable = true
 git_tag_enable = true
-# workspace-hack is disabled before publishing, which dirties the tree
+# Publishing removes the private workspace-hack dependency from package manifests.
 allow_dirty = true
+publish_allow_dirty = true
 
 # Keep the extracted consumer private until CP8 verifies the entire release.
 [[package]]
