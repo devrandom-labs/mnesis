@@ -69,6 +69,7 @@ mod error;
 #[cfg(feature = "export")]
 mod export;
 mod global_seq;
+mod inbox;
 mod limits;
 mod manifest;
 mod partition;

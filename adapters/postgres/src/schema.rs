@@ -112,6 +112,15 @@ async fn validate_current(connection: &mut PgConnection) -> Result<History, Post
             "checkpoint columns, bounds, logging, primary key or identity reference differ",
         ));
     }
+    let inbox: bool = sqlx::query_scalar(include_str!("inbox.sql"))
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(PostgresError::Sqlx)?;
+    if !inbox {
+        return Err(incompatible(
+            "command outcome or authority storage differs from the required schema",
+        ));
+    }
     history::load(connection).await
 }
 

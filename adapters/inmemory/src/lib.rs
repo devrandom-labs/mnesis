@@ -30,6 +30,7 @@ use mnesis_wake::{NotifyError, StreamNotifiers, WakeReg};
 mod checkpoint;
 #[cfg(feature = "export")]
 mod export;
+mod inbox;
 mod snapshot;
 
 pub use checkpoint::InMemoryCheckpointStore;
@@ -150,6 +151,7 @@ struct StoredFrame {
 /// guard across the `.await` of two nested locks — correct only by a fixed
 /// acquire order, a latent hazard for a fixture every adapter test builds on).
 struct Inner {
+    inbox: inbox::Inbox,
     /// Per-stream event rows in insertion = version order, keyed by the
     /// stream's **stable byte identity** ([`StreamKey`], `Hash + Eq` over its
     /// raw bytes) — never its lossy `Display` (a binary id `[0xde, 0xad]` and
@@ -174,6 +176,7 @@ impl Default for Inner {
         Self {
             streams: HashMap::new(),
             next_global_seq: InMemoryAllPos::INITIAL,
+            inbox: inbox::Inbox::default(),
             global_index: BTreeMap::new(),
         }
     }
@@ -436,37 +439,36 @@ fn inmemory_validation_err(
         }
     }
 }
-impl RawEventStore for InMemoryStore {
-    type Error = InMemoryStoreError;
-    type Stream = InMemoryStream;
-    type AllPosition = InMemoryAllPos;
-    type AllStream = InMemoryAllStream;
 
-    async fn append(
-        &self,
+impl Inner {
+    fn stream_version(&self, id: &StreamKey) -> Result<Option<Version>, InMemoryStoreError> {
+        let count = self.streams.get(id).map_or(0, Vec::len);
+        u64::try_from(count)
+            .map(Version::new)
+            .map_err(|_| InMemoryStoreError::VersionOverflow)
+    }
+
+    /// Validate, stage and publish a batch under the caller's commit lock.
+    fn append(
+        &mut self,
         id: &StreamKey,
         expected_version: Option<Version>,
         envelopes: PendingBatch<'_>,
-    ) -> Result<Self::AllPosition, AppendError<Self::Error>> {
-        let mut guard = self.inner.lock().await;
-
-        // Kernel-owned contract: optimistic concurrency + strict-sequential
-        // versions, shared by every adapter (see `mnesis_store::store`). The
-        // current version is the live stream length — read by *borrow* so a
-        // rejected append leaves no empty stream entry behind (the entry is
-        // created only at the commit below). usize ≤ u64 on every supported
-        // (32/64-bit) target; the `map_err` is an unreachable belt-and-braces
-        // guard, not a Rule-3 `|_|` discard (mirrors `atomic_append_many`).
-        let current = u64::try_from(guard.streams.get(id).map_or(0, Vec::len))
-            .map_err(|_| AppendError::Store(InMemoryStoreError::VersionOverflow))?;
-        mnesis_store::store::validate_append_versions(current, expected_version, envelopes, id)
-            .map_err(|e| inmemory_validation_err(id, &e))?;
+    ) -> Result<InMemoryAllPos, AppendError<InMemoryStoreError>> {
+        let current = self.stream_version(id).map_err(AppendError::Store)?;
+        mnesis_store::store::validate_append_versions(
+            current.map_or(0, Version::as_u64),
+            expected_version,
+            envelopes,
+            id,
+        )
+        .map_err(|e| inmemory_validation_err(id, &e))?;
 
         // Assign an `$all` position to each event — monotonic across all
         // streams; gaps are permitted by the `RawEventStore` contract. Frames
         // are built (fallible encode) *before* any store mutation, so an encode
         // or overflow error leaves the store untouched (all-or-nothing).
-        let mut seq = guard.next_global_seq;
+        let mut seq = self.next_global_seq;
         // The position `append` returns (#330). The batch is non-empty by
         // construction, so the loop below runs at least once and overwrites this
         // seed before it is read.
@@ -487,19 +489,36 @@ impl RawEventStore for InMemoryStore {
         // Commit — advance the counter, index by `$all` position, and store the
         // events per-stream, all in one critical section so a reader never sees
         // the `$all` index and the per-stream store diverge.
-        guard.next_global_seq = seq;
+        self.next_global_seq = seq;
         for (pos, frame) in &rows {
-            guard.global_index.insert(*pos, (id.clone(), frame.clone()));
+            self.global_index.insert(*pos, (id.clone(), frame.clone()));
         }
-        guard
-            .streams
+        self.streams
             .entry(id.clone())
             .or_default()
             .extend(rows.into_iter().map(|(_, frame)| frame));
 
-        // Release lock before notifying to avoid contention: subscribers
-        // wake up and immediately try to acquire the same Mutex.
-        drop(guard);
+        Ok(last_assigned)
+    }
+}
+
+impl RawEventStore for InMemoryStore {
+    type Error = InMemoryStoreError;
+    type Stream = InMemoryStream;
+    type AllPosition = InMemoryAllPos;
+    type AllStream = InMemoryAllStream;
+
+    async fn append(
+        &self,
+        id: &StreamKey,
+        expected_version: Option<Version>,
+        envelopes: PendingBatch<'_>,
+    ) -> Result<Self::AllPosition, AppendError<Self::Error>> {
+        let last_assigned = self
+            .inner
+            .lock()
+            .await
+            .append(id, expected_version, envelopes)?;
 
         // Wake the subscribers parked on this stream, keyed by the stable
         // byte representation (`as_ref`), matching `register`. `wake` also
@@ -695,15 +714,11 @@ impl AtomicAppend for InMemoryStore {
 
         // Validate every distinct target against its committed head before mutation.
         for (index, w) in writes.iter().enumerate() {
-            let key = w.target.clone();
-            let actual_raw = u64::try_from(guard.streams.get(&key).map_or(0, Vec::len))
-                .map_err(|_| AtomicAppendError::Store(InMemoryStoreError::VersionOverflow))?;
-            let expected_raw = w.expected_version.map_or(0, Version::as_u64);
-            if actual_raw != expected_raw {
-                return Err(AtomicAppendError::Conflict {
-                    index,
-                    actual: Version::new(actual_raw),
-                });
+            let actual = guard
+                .stream_version(&w.target)
+                .map_err(AtomicAppendError::Store)?;
+            if actual != w.expected_version {
+                return Err(AtomicAppendError::Conflict { index, actual });
             }
         }
 

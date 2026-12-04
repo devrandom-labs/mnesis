@@ -17,6 +17,9 @@ async fn prepare(
     index: usize,
     write: &PlannedAppend,
 ) -> Result<Option<i64>, AtomicAppendError<PostgresError>> {
+    super::inbox::share(connection, &write.target)
+        .await
+        .map_err(AtomicAppendError::Store)?;
     let head = read_head(connection, &write.target)
         .await
         .map_err(AtomicAppendError::Store)?;

@@ -60,12 +60,13 @@ pub enum PlanError {
 
 /// Frames prepared before acquiring the writer transaction. The private
 /// vector is created only from a nonempty batch and consumed exactly once.
-pub struct PreparedRun {
+pub struct PreparedRun<'a> {
+    pub(crate) envelopes: PendingBatch<'a>,
     frames: Vec<Bytes>,
 }
 
 /// Encode the immutable event frames without acquiring an engine lock.
-pub fn prepare_run(envelopes: PendingBatch<'_>) -> Result<PreparedRun, PlanError> {
+pub fn prepare_run(envelopes: PendingBatch<'_>) -> Result<PreparedRun<'_>, PlanError> {
     let frames = envelopes
         .iter()
         .map(|env| {
@@ -82,7 +83,7 @@ pub fn prepare_run(envelopes: PendingBatch<'_>) -> Result<PreparedRun, PlanError
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(PreparedRun { frames })
+    Ok(PreparedRun { envelopes, frames })
 }
 
 #[cfg(test)]
@@ -100,7 +101,7 @@ pub fn plan_prepared_run(
     current_version: u64,
     current_global: u64,
     id: &StreamKey,
-    prepared: PreparedRun,
+    prepared: PreparedRun<'_>,
 ) -> Result<PlannedRun, PlanError> {
     let id_bytes = id.as_ref();
     let mut version = current_version;

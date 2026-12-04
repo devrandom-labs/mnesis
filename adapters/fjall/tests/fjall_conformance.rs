@@ -48,3 +48,7 @@ mnesis_store_testing::conformance_lifecycle! {
         (reopened, dir)
     },
 }
+
+mnesis_store_testing::conformance_command_inbox! {
+    factory: open_fresh,
+}

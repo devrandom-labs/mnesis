@@ -32,6 +32,8 @@ use crate::{History, Limits, durability};
 #[cfg(feature = "import")]
 mod atomic;
 
+mod inbox;
+
 #[cfg(feature = "snapshot")]
 mod snapshot;
 
@@ -642,6 +644,7 @@ impl RawEventStore for PostgresStore {
         // not drop it without raising the isolation level here.
         let mut tx = self.pool().begin().await.map_err(store_err)?;
 
+        inbox::share(&mut tx, id).await.map_err(AppendError::Store)?;
         let head = read_head(&mut tx, id).await.map_err(AppendError::Store)?;
         let current = head_version(head.as_ref(), id)
             .map_err(AppendError::Store)?

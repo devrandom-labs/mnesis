@@ -21,3 +21,7 @@ mnesis_store_testing::conformance_snapshot! {
     positions: (Version::new(5).unwrap(), Version::new(9).unwrap()),
     extremes: (Version::new(1).unwrap(), Version::new(u64::MAX).unwrap()),
 }
+
+mnesis_store_testing::conformance_command_inbox! {
+    factory: || async { (InMemoryStore::new(), ()) },
+}

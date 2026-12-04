@@ -262,6 +262,22 @@ if that observation fails, the original database error remains a store error.
 All local wakes precede one bounded native-hint deadline for the whole batch.
 The completion PRD still tracks required import, recovery and capacity evidence.
 
+## Command inbox
+
+A command writer additionally needs `SELECT, INSERT` on `mnesis.commands` and
+`SELECT, INSERT, UPDATE (epoch)` on `mnesis.authorities`. The command table
+retains the first outcome and receipt for each stream and command ID.
+Ownership changes and command writes take an exclusive transaction advisory
+lock on the stream. Ordinary appends and imports take shared locks before
+reading heads and continue to compete through the event version constraint.
+Unrelated streams can proceed concurrently. A lock-hash collision can make
+two streams wait for each other. Their IDs and records are always compared
+exactly. Outcomes count the stream ID, command ID, fingerprint, payload and the
+normal 32-byte scalar allowance against the configured row limit. Physical
+backup preserves command rows and their original history-scoped positions.
+Logical event export contains events alone. Rebuild consumers must obtain a
+consistent command inbox separately if they need to recover prior outcomes.
+
 ## Aggregate snapshots
 
 The `snapshot` feature implements `SnapshotStore<Vec<u8>, Version>`. Use the

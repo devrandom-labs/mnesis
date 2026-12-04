@@ -21,8 +21,13 @@ use mnesis_fjall::{Durability, FjallError, FjallStore, GlobalSeq};
 use mnesis_store::envelope::pending_envelope;
 use mnesis_store::error::AppendError;
 use mnesis_store::import::{AtomicAppend, AtomicAppendError, PlannedAppend};
+use mnesis_store::inbox::{
+    AuthorityChange, CommandInbox, CommandKey, CommandLookup, CommandOutcome, CommandReceipt,
+    CommandWrite, Recording,
+};
 use mnesis_store::state::SnapshotStore;
 use mnesis_store::wake::{WakeRegistration, WakeSource};
+use mnesis_store::{Payload, SchemaVersion};
 use mnesis_store::{PendingBatch, RawEventStore, StreamKey};
 use std::io::Write;
 use std::num::NonZeroU32;
@@ -32,6 +37,10 @@ use std::process::Command;
 mod support;
 
 const PATH_ENV: &str = "MNESIS_FAULT_DB";
+const KEY: CommandKey = CommandKey {
+    id: [7; 32],
+    fingerprint: [8; 32],
+};
 const MARKER: &str = "MNESIS_FAULT_ASSERTIONS_PASSED";
 
 #[test]
@@ -43,7 +52,14 @@ fn journal_write_and_sync_failures_are_reported_without_partial_transactions() {
     let library_dir = tempfile::tempdir().unwrap();
     let library = compile_injector(library_dir.path());
     for operation in ["write", "sync"] {
-        for action in ["append", "atomic", "snapshot", "projection", "flush"] {
+        for action in [
+            "append",
+            "atomic",
+            "command",
+            "snapshot",
+            "projection",
+            "flush",
+        ] {
             for policy in ["all", "data"] {
                 if action == "flush" && operation == "write" {
                     continue;
@@ -143,6 +159,10 @@ async fn fault_child(path: &Path) {
     )
     .await
     .unwrap();
+    if action == "command" {
+        let owner = store.transfer_authority(&id, None).await.unwrap();
+        assert_eq!(owner, AuthorityChange::Advanced(std::num::NonZeroU64::MIN));
+    }
     let registration = store.register(None).unwrap();
     let wake = registration.arm();
     // Opening an empty marker arms faults without performing a write syscall.
@@ -203,6 +223,29 @@ async fn attempt(store: &FjallStore, id: &StreamKey, action: &str) -> Result<(),
             .map_err(|error| match error {
                 AppendError::Store(source) => source,
                 other => panic!("unexpected validation failure: {other:?}"),
+            }),
+        "command" => store
+            .commit_command(
+                id,
+                CommandWrite {
+                    epoch: std::num::NonZeroU64::MIN,
+                    expected: Some(Version::INITIAL),
+                    events: Some(PendingBatch::of(&event(2, state))),
+                    recording: Recording::Record {
+                        key: KEY,
+                        outcome: CommandOutcome {
+                            schema: SchemaVersion::INITIAL,
+                            payload: Payload::from_bytes(bytes::Bytes::from_static(b"outcome"))
+                                .unwrap(),
+                        },
+                    },
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| match error {
+                AppendError::Store(source) => source,
+                other => panic!("unexpected command rejection: {other:?}"),
             }),
         "atomic" => {
             let writes = [
@@ -299,6 +342,24 @@ async fn check_recovered(path: &Path, action: &str, operation: &str) {
         .await
         .unwrap();
     check_events(&all, &rows, &other_rows, action, operation);
+    if action == "command" {
+        match store.lookup_command(&id, KEY).await.unwrap() {
+            CommandLookup::Missing => assert_eq!(rows.len(), 1, "event without command receipt"),
+            CommandLookup::Recorded(record) => {
+                assert_eq!(rows.len(), 2, "receipt without event");
+                assert_eq!(
+                    record.receipt,
+                    CommandReceipt {
+                        version: Version::new(2),
+                        position: GlobalSeq::new(2)
+                    }
+                );
+                assert_eq!(record.outcome.schema, SchemaVersion::INITIAL);
+                assert_eq!(record.outcome.payload.as_slice(), b"outcome");
+            }
+            CommandLookup::FingerprintMismatch => panic!("recorded identity changed"),
+        }
+    }
     let snapshot = <FjallStore as SnapshotStore<Vec<u8>, Version>>::hydrate(&store, &id, schema())
         .await
         .unwrap()
@@ -346,7 +407,7 @@ fn check_events(
     let other = StreamKey::from_slice(b"b");
     assert_eq!(rows[0].payload(), &[7], "acknowledged event must survive");
     match action {
-        "append" => {
+        "append" | "command" => {
             assert!(rows.len() == 1 || rows.len() == 2);
             assert!(other_rows.is_empty());
         }
