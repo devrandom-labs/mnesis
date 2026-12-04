@@ -6,6 +6,9 @@
 //! Keep recorded outcomes for the lifetime of the stream. There is no expiry or
 //! reuse of IDs. Outcome bytes have an explicit schema version and may contain
 //! private application data. Authorize callers before exposing these methods.
+//! Ownership transfers preserve records. Event-only exports contain neither
+//! ownership nor receipts. To recover both, restore a consistent backup of the
+//! entire backing store. In-memory records live for the store instance.
 
 use core::future::Future;
 use core::num::NonZeroU64;
@@ -37,7 +40,10 @@ pub enum Recording {
     /// Fence the write without retaining a command ID or outcome.
     Omit,
     /// Atomically retain this result and its original store receipt.
-    Record { key: CommandKey, outcome: CommandOutcome },
+    Record {
+        key: CommandKey,
+        outcome: CommandOutcome,
+    },
 }
 
 /// All changes proposed by one command to one stream.
@@ -72,6 +78,7 @@ pub struct RecordedCommand<P> {
 }
 
 /// Result of one point lookup by stream and command ID.
+#[must_use]
 pub enum CommandLookup<P> {
     /// No record was present at the instant of lookup. An overlapping request
     /// could still commit. An unrecorded command leaves no evidence here.
@@ -83,6 +90,7 @@ pub enum CommandLookup<P> {
 }
 
 /// Outcome of the atomic attempt, distinguished from an adapter I/O failure.
+#[must_use]
 pub enum CommandCommit<P> {
     /// This attempt committed.
     Committed(CommandReceipt<P>),
@@ -96,6 +104,7 @@ pub enum CommandCommit<P> {
 
 /// Result of advancing a stream's authority by one epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
 pub enum AuthorityChange {
     /// The new epoch was installed.
     Advanced(NonZeroU64),
@@ -107,20 +116,20 @@ pub enum AuthorityChange {
 
 impl AuthorityChange {
     /// Decide a guarded transfer inside the adapter's write transaction.
-    #[must_use]
     pub fn compare(current: Option<NonZeroU64>, expected: Option<NonZeroU64>) -> Self {
         if current != expected {
             return Self::Mismatch { current };
         }
-        match current {
-            None => Self::Advanced(NonZeroU64::MIN),
-            Some(epoch) => epoch.checked_add(1).map_or(Self::Exhausted, Self::Advanced),
-        }
+        current.map_or(Self::Advanced(NonZeroU64::MIN), |epoch| {
+            epoch.checked_add(1).map_or(Self::Exhausted, Self::Advanced)
+        })
     }
 }
 
-/// Optional atomic command capability. Implement only if the backend can
-/// serialize ownership transfer, stream version checks, appends and recording.
+/// Atomic command writes under stream ownership.
+///
+/// Implement only if the backend can serialize ownership transfer, stream
+/// version checks, appends and recording.
 /// Consumers requiring fencing must route all guarded commands through this
 /// trait. An unrestricted raw append has no caller epoch.
 ///
@@ -152,4 +161,23 @@ pub trait CommandInbox: RawEventStore {
         stream: &StreamKey,
         write: CommandWrite<'_>,
     ) -> impl Future<Output = Result<CommandCommit<Self::AllPosition>, AppendError<Self::Error>>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AuthorityChange;
+    use core::num::NonZeroU64;
+
+    #[test]
+    fn final_epoch_cannot_wrap_or_be_reclaimed() {
+        let max = Some(NonZeroU64::MAX);
+        assert_eq!(
+            AuthorityChange::compare(max, max),
+            AuthorityChange::Exhausted
+        );
+        assert_eq!(
+            AuthorityChange::compare(max, None),
+            AuthorityChange::Mismatch { current: max }
+        );
+    }
 }

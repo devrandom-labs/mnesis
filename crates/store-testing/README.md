@@ -15,7 +15,7 @@ mnesis-store-testing = "0.1"
 mnesis_store_testing::conformance!(|| async { (MyStore::new(), ()) });
 ```
 
-Four macros: `conformance!` (core matrix), `conformance_atomic_append!`, `conformance_snapshot!`, `conformance_lifecycle!` (persistent adapters). Each generates one named `#[tokio::test]` per check. The crate docs carry the full **writing-a-store-adapter guide**.
+The conformance macros include `conformance!` (core matrix), `conformance_command_inbox!` (ownership, retries and receipts), `conformance_atomic_append!`, `conformance_snapshot!`, `conformance_lifecycle!` (persistent adapters). Each generates one named `#[tokio::test]` per check. The crate docs carry the full **writing-a-store-adapter guide**.
 
 ## Features
 
