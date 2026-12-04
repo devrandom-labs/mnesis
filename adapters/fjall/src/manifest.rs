@@ -4,21 +4,26 @@ use crate::{AllIndex, FjallError};
 
 const KEYSPACE: &str = "mnesis_meta";
 const KEY: &[u8] = b"layout";
-const LAYOUT_VERSION: u8 = 2;
+const LAYOUT_VERSION: u8 = 3;
+const PREVIOUS_LAYOUT: u8 = 2;
 
-/// Initialize only an empty database; otherwise require its persisted layout.
+/// Initialize an empty database or validate its marked layout and index.
 #[allow(
     clippy::significant_drop_tightening,
     reason = "writer lock spans manifest validation and conditional initialization; commit consumes the transaction"
 )]
-pub fn validate(db: &SingleWriterTxDatabase, requested: AllIndex) -> Result<(), FjallError> {
+pub fn validate(
+    db: &SingleWriterTxDatabase,
+    requested: AllIndex,
+    upgrade_layout: bool,
+) -> Result<(), FjallError> {
     let metadata = db.keyspace(KEYSPACE, KeyspaceCreateOptions::default)?;
     let mut tx = db.write_tx().durability(Some(PersistMode::SyncAll));
     if let Some(bytes) = tx.get(&metadata, KEY)? {
         let [version, mode] = bytes.as_ref() else {
             return Err(FjallError::InvalidManifest);
         };
-        if *version != LAYOUT_VERSION {
+        if *version != LAYOUT_VERSION && !(*version == PREVIOUS_LAYOUT && upgrade_layout) {
             return Err(FjallError::UnsupportedLayout { version: *version });
         }
         let stored = match mode {
@@ -29,7 +34,12 @@ pub fn validate(db: &SingleWriterTxDatabase, requested: AllIndex) -> Result<(), 
         if stored != requested {
             return Err(FjallError::IndexModeMismatch { stored, requested });
         }
-        drop(tx);
+        if *version == PREVIOUS_LAYOUT {
+            tx.insert(&metadata, KEY, [LAYOUT_VERSION, *mode]);
+            tx.commit()?;
+        } else {
+            drop(tx);
+        }
         return Ok(());
     }
 
@@ -63,14 +73,14 @@ mod tests {
             };
             {
                 let db = SingleWriterTxDatabase::builder(dir.path()).open().unwrap();
-                validate(&db, stored).unwrap();
+                validate(&db, stored, false).unwrap();
             }
             let db = SingleWriterTxDatabase::builder(dir.path()).open().unwrap();
             assert!(matches!(
-                validate(&db, requested),
+                validate(&db, requested, false),
                 Err(FjallError::IndexModeMismatch { .. })
             ));
-            validate(&db, stored).unwrap();
+            validate(&db, stored, false).unwrap();
         }
     }
 
@@ -85,7 +95,7 @@ mod tests {
             if has_data {
                 events.insert(b"legacy", b"event").unwrap();
             }
-            let result = validate(&db, AllIndex::Denormalized);
+            let result = validate(&db, AllIndex::Denormalized, false);
             if has_data {
                 assert!(matches!(result, Err(FjallError::UnmarkedDatabase)));
                 assert_eq!(events.get(b"legacy").unwrap().unwrap().as_ref(), b"event");
@@ -95,7 +105,7 @@ mod tests {
                 assert!(metadata.get(KEY).unwrap().is_none());
             } else {
                 result.unwrap();
-                validate(&db, AllIndex::Denormalized).unwrap();
+                validate(&db, AllIndex::Denormalized, false).unwrap();
             }
         }
     }
@@ -107,7 +117,7 @@ mod tests {
             &[1][..],
             &[1, 1][..],
             &[2, 7][..],
-            &[3, 1][..],
+            &[4, 1][..],
             &[2, 1, 0][..],
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -117,7 +127,7 @@ mod tests {
                 .unwrap();
             metadata.insert(KEY, value).unwrap();
             assert!(matches!(
-                validate(&db, AllIndex::Denormalized),
+                validate(&db, AllIndex::Denormalized, true),
                 Err(FjallError::InvalidManifest | FjallError::UnsupportedLayout { .. })
             ));
             assert_eq!(metadata.get(KEY).unwrap().unwrap().as_ref(), value);

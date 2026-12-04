@@ -78,6 +78,16 @@ impl Storage {
             .partitions
             .read_version(tx, id)
             .map_err(AppendError::Store)?;
+        self.stage_append_at(tx, id, (current_version, expected_version), prepared)
+    }
+
+    pub(crate) fn stage_append_at(
+        &self,
+        tx: &mut fjall::SingleWriterWriteTx<'_>,
+        id: &StreamKey,
+        (current_version, expected_version): (u64, Option<Version>),
+        prepared: plan::PreparedRun<'_>,
+    ) -> Result<GlobalSeq, AppendError<FjallError>> {
         // Kernel-owned contract: optimistic concurrency + strict-sequential
         // versions, shared by every adapter (see `mnesis_store::store`).
         mnesis_store::store::validate_append_versions(

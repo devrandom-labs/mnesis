@@ -27,6 +27,7 @@ pub struct FjallStoreBuilder<S = (), E = ()> {
     streams_config: S,
     events_config: E,
     all_index: AllIndex,
+    upgrade_layout: bool,
     durability: Durability,
     blocking: BlockingConfig,
 }
@@ -39,6 +40,7 @@ impl FjallStoreBuilder {
             streams_config: (),
             events_config: (),
             all_index: AllIndex::default(),
+            upgrade_layout: false,
             durability: Durability::default(),
             blocking: BlockingConfig::default(),
         }
@@ -46,6 +48,14 @@ impl FjallStoreBuilder {
 }
 
 impl<S, E> FjallStoreBuilder<S, E> {
+    /// Allow upgrading layout 2 to layout 3 with the same index mode.
+    /// Stop other users and verify a physical backup before enabling this.
+    #[must_use]
+    pub const fn upgrade_layout(mut self, enabled: bool) -> Self {
+        self.upgrade_layout = enabled;
+        self
+    }
+
     /// Bound queued worker jobs and scan batches. Defaults to 32 waiting jobs,
     /// 32 cursor/cleanup slots, 64 rows per scan job and a 1 MiB serialized scan
     /// byte budget. A full cursor pool rejects new scans with a typed error.
@@ -91,6 +101,7 @@ impl<S, E> FjallStoreBuilder<S, E> {
             streams_config: f,
             events_config: self.events_config,
             all_index: self.all_index,
+            upgrade_layout: self.upgrade_layout,
             durability: self.durability,
             blocking: self.blocking,
         }
@@ -116,6 +127,7 @@ impl<S, E> FjallStoreBuilder<S, E> {
             streams_config: self.streams_config,
             events_config: f,
             all_index: self.all_index,
+            upgrade_layout: self.upgrade_layout,
             durability: self.durability,
             blocking: self.blocking,
         }
@@ -140,7 +152,7 @@ impl<S: KeyspaceConfig, E: KeyspaceConfig> FjallStoreBuilder<S, E> {
     /// be exported with its original adapter and imported into a new database.
     pub fn open(self) -> Result<FjallStore, FjallError> {
         let db = fjall::SingleWriterTxDatabase::builder(&self.path).open()?;
-        crate::manifest::validate(&db, self.all_index)?;
+        crate::manifest::validate(&db, self.all_index, self.upgrade_layout)?;
 
         let streams_opts = self.streams_config.apply(point_read_defaults());
         let streams = db.keyspace("streams", || streams_opts)?;

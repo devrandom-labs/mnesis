@@ -11,7 +11,8 @@ use core::num::NonZeroU64;
 use fjall::{Readable, SingleWriterWriteTx, Slice};
 use mnesis::{ErrorId, Version};
 use mnesis_store::inbox::{
-    CommandKey, CommandLookup, CommandOutcome, CommandReceipt, RecordedCommand,
+    CommandKey, CommandLookup, CommandOutcome, CommandReceipt, MAX_POLICY_BYTES, Policy,
+    PolicyRevision, PolicyValue, RecordedCommand,
 };
 use mnesis_store::{Payload, SchemaVersion, StreamKey};
 
@@ -46,7 +47,59 @@ fn nonzero(bytes: &[u8], stream: &StreamKey) -> Result<NonZeroU64, FjallError> {
     NonZeroU64::new(u64::from_be_bytes(word)).ok_or_else(|| corrupt(stream))
 }
 
+pub struct PolicyRow {
+    revision: PolicyRevision,
+    row: Slice,
+}
+
+impl PolicyRow {
+    pub(crate) const fn revision(&self) -> PolicyRevision {
+        self.revision
+    }
+
+    pub(crate) fn value(&self, stream: &StreamKey) -> Result<Policy, FjallError> {
+        let value = PolicyValue::from_slice(&self.row[8..]).map_err(|_| corrupt(stream))?;
+        Ok(Policy {
+            revision: self.revision,
+            value,
+        })
+    }
+}
+
 impl Partitions {
+    pub(crate) fn policy(
+        &self,
+        tx: &impl Readable,
+        stream: &StreamKey,
+    ) -> Result<Option<PolicyRow>, FjallError> {
+        crate::limits::validate_key(stream.as_bytes(), crate::MAX_STREAM_ID_LEN)?;
+        tx.get(&self.global, [b"Q", stream.as_bytes()].concat())?
+            .map(|row| {
+                let (prefix, body) = row
+                    .split_first_chunk::<8>()
+                    .ok_or_else(|| corrupt(stream))?;
+                if body.len() > MAX_POLICY_BYTES {
+                    return Err(corrupt(stream));
+                }
+                let revision = PolicyRevision::new(nonzero(prefix, stream)?);
+                Ok(PolicyRow { revision, row })
+            })
+            .transpose()
+    }
+
+    pub(crate) fn set_policy(
+        &self,
+        tx: &mut SingleWriterWriteTx<'_>,
+        stream: &StreamKey,
+        revision: PolicyRevision,
+        value: &PolicyValue,
+    ) {
+        // The caller already validated the same stream key during comparison.
+        let key = [b"Q", stream.as_bytes()].concat();
+        let row = [&revision.get().to_be_bytes()[..], value.as_slice()].concat();
+        tx.insert(&self.global, key, row);
+    }
+
     pub(crate) fn authority(
         &self,
         tx: &impl Readable,
