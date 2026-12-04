@@ -11,6 +11,7 @@
 
 use ed25519_dalek::SigningKey;
 use futures::StreamExt;
+use getrandom::{SysRng, rand_core::UnwrapErr};
 use mnesis::Version;
 use mnesis_example_signed_events::domain::{
     Incept, RegisterEvent, RegisterId, SignedRegister, SubmitSet, event_digest,
@@ -18,7 +19,6 @@ use mnesis_example_signed_events::domain::{
 use mnesis_fjall::FjallStore;
 use mnesis_store::store::{RawEventStore, Store};
 use mnesis_store::{CommandRepository, Repository, StreamKey};
-use rand_core::OsRng;
 use tempfile::TempDir;
 
 fn open() -> (TempDir, Store<FjallStore>) {
@@ -31,7 +31,7 @@ fn open() -> (TempDir, Store<FjallStore>) {
 }
 
 fn keypair() -> (SigningKey, RegisterId) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let id = RegisterId::from_pubkey(&signing_key.verifying_key().to_bytes());
     (signing_key, id)
 }

@@ -15,9 +15,10 @@ publish = false
 aligned-vec = { version = "0.6", default-features = false, features = ["std"] }
 bytes = { version = "1" }
 crossbeam-utils = { version = "0.8" }
-crypto-common = { version = "0.1", default-features = false, features = ["std"] }
-digest = { version = "0.10", features = ["std"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+crypto-common = { version = "0.2", default-features = false, features = ["rand_core"] }
+curve25519-dalek = { version = "5", default-features = false, features = ["precomputed-tables", "rand_core", "zeroize"] }
+digest = { version = "0.11", features = ["mac", "rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 either = { version = "1", features = ["serde", "use_std"] }
 event-listener = { version = "5" }
 foldhash = { version = "0.2" }
@@ -28,7 +29,7 @@ futures-io = { version = "0.3" }
 futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
-getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
+getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown = { version = "0.16" }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", "service"] }
@@ -37,23 +38,22 @@ log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
 num-traits = { version = "0.2" }
 once_cell = { version = "1" }
-rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "meta", "std"] }
 regex-syntax = { version = "0.8" }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
-sha2 = { version = "0.10" }
+signature = { version = "3", default-features = false, features = ["rand_core"] }
 slab = { version = "0.4", default-features = false, features = ["std"] }
 smallvec = { version = "1", default-features = false, features = ["const_new", "serde"] }
 sqlx-core = { version = "0.9", features = ["_rt-tokio", "_tls-rustls-ring-native-roots", "any", "json", "migrate", "offline"] }
+subtle = { version = "2", default-features = false, features = ["const-generics"] }
 thiserror = { version = "2" }
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", default-features = false, features = ["log", "make", "timeout", "util"] }
 tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }
 trybuild = { version = "1", default-features = false, features = ["diff"] }
-typenum = { version = "1", default-features = false, features = ["const-generics"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 zeroize = { version = "1" }
 
@@ -61,9 +61,10 @@ zeroize = { version = "1" }
 aligned-vec = { version = "0.6", default-features = false, features = ["std"] }
 bytes = { version = "1" }
 crossbeam-utils = { version = "0.8" }
-crypto-common = { version = "0.1", default-features = false, features = ["std"] }
-digest = { version = "0.10", features = ["std"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+crypto-common = { version = "0.2", default-features = false, features = ["rand_core"] }
+curve25519-dalek = { version = "5", default-features = false, features = ["precomputed-tables", "rand_core", "zeroize"] }
+digest = { version = "0.11", features = ["mac", "rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 either = { version = "1", features = ["serde", "use_std"] }
 event-listener = { version = "5" }
 foldhash = { version = "0.2" }
@@ -74,7 +75,7 @@ futures-io = { version = "0.3" }
 futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
-getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
+getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown = { version = "0.16" }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", "service"] }
@@ -84,16 +85,16 @@ memchr = { version = "2" }
 num-traits = { version = "0.2" }
 once_cell = { version = "1" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
-rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "meta", "std"] }
 regex-syntax = { version = "0.8" }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
-sha2 = { version = "0.10" }
+signature = { version = "3", default-features = false, features = ["rand_core"] }
 slab = { version = "0.4", default-features = false, features = ["std"] }
 smallvec = { version = "1", default-features = false, features = ["const_new", "serde"] }
 sqlx-core = { version = "0.9", features = ["_rt-tokio", "_tls-rustls-ring-native-roots", "any", "json", "migrate", "offline"] }
+subtle = { version = "2", default-features = false, features = ["const-generics"] }
 syn = { version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 thiserror = { version = "2" }
 tokio = { version = "1", features = ["full"] }
@@ -101,14 +102,15 @@ tower = { version = "0.5", default-features = false, features = ["log", "make", 
 tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }
 trybuild = { version = "1", default-features = false, features = ["diff"] }
-typenum = { version = "1", default-features = false, features = ["const-generics"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 zeroize = { version = "1" }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
+getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
+getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 
 ### END HAKARI SECTION
