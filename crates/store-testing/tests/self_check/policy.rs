@@ -1,13 +1,14 @@
 //! The same public conformance checks must reject incorrect adapter responses.
 use std::time::Duration;
 
+use bytes::Bytes;
 use mnesis_inmemory::InMemoryStore;
 use mnesis_store::inbox::{
-    CommandCommit, CommandKey, CommandLookup, GuardedCommit, GuardedWrite, MAX_POLICY_BYTES,
-    PolicyChange, PolicyInbox, PolicyRead, PolicyRevision, PolicyValue,
+    CommandCommit, CommandKey, CommandLookup, CommandOutcome, GuardedCommit, GuardedWrite,
+    MAX_POLICY_BYTES, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision, PolicyValue,
 };
 use mnesis_store::wake::WakeSource;
-use mnesis_store::{AppendError, RawEventStore, StreamKey};
+use mnesis_store::{AppendError, Payload, RawEventStore, SchemaVersion, StreamKey};
 use mnesis_store_testing::policy;
 
 use super::{Adapter, Fault, First};
@@ -84,12 +85,9 @@ impl PolicyInbox for Adapter {
     ) -> Result<GuardedCommit<Self::AllPosition>, AppendError<<Self as RawEventStore>::Error>> {
         if matches!(self.fault, Fault::Policy(Response::RetainOmittedId)) && write.record.is_none()
         {
-            write.record = Some(mnesis_store::inbox::CommandOutcome {
-                schema: mnesis_store::SchemaVersion::from_u32(1).unwrap(),
-                payload: mnesis_store::Payload::from_bytes(bytes::Bytes::from_static(
-                    b"unexpected record",
-                ))
-                .unwrap(),
+            write.record = Some(CommandOutcome {
+                schema: SchemaVersion::from_u32(1).unwrap(),
+                payload: Payload::from_bytes(Bytes::from_static(b"unexpected record")).unwrap(),
             });
         }
         let proposes_events = write.events.is_some();
