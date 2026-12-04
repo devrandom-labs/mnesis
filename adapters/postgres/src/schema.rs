@@ -212,7 +212,7 @@ mod tests {
             .fetch_one(&mut *transaction)
             .await?;
         assert_eq!(during, "pg_catalog");
-        transaction.rollback().await?;
+        transaction.commit().await?;
         let after: String = sqlx::query_scalar("SHOW search_path")
             .fetch_one(&mut connection)
             .await?;
