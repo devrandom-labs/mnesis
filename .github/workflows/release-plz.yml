@@ -103,16 +103,14 @@ jobs:
           # An updated PR head fails the expectedHeadOid check instead of overwrite.
           gh api graphql --input "$RUNNER_TEMP/release-locks.json"
 
-      # workspace-hack must never leak into the published manifests. `cargo hakari
-      # disable` strips the workspace-hack dependency edges before publish; it is
-      # the workspace analogue cesr (a single crate) does not need.
       - name: Install cargo-hakari
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-hakari
 
-      - name: Disable workspace-hack for publishing
-        run: cargo hakari disable
+      # Remove the private path dependency before Cargo normalizes each manifest.
+      - name: Remove workspace-hack from published packages
+        run: cargo hakari remove-deps --yes
 
       # On a release commit, cut the version + changelog, tag, make the GitHub
       # release, and publish the crates to crates.io. Use the built-in token
