@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/devrandom-labs/mnesis/compare/mnesis-store-v0.6.0...mnesis-store-v0.7.0) - 2026-12-04
+
+### Added
+
+- *(store)* [**breaking**] add guarded inbox policy ([#427](https://github.com/devrandom-labs/mnesis/pull/427))
+
 ## [0.6.0](https://github.com/devrandom-labs/mnesis/compare/mnesis-store-v0.5.3...mnesis-store-v0.6.0) - 2026-12-04
 
 ### Added

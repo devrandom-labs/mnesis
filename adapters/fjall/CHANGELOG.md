@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/devrandom-labs/mnesis/compare/mnesis-fjall-v0.6.0...mnesis-fjall-v0.7.0) - 2026-12-04
+
+### Added
+
+- *(store)* [**breaking**] add guarded inbox policy ([#427](https://github.com/devrandom-labs/mnesis/pull/427))
+
+### Upgrading from 0.6.0
+
+Stop every process using the store and verify a physical copy of the layout-2
+directory. Open it once with the original `AllIndex` mode and
+`FjallStore::builder(path).all_index(mode).upgrade_layout(true).open()`.
+Keep the same index mode on routine 0.7.0 opens and remove
+`upgrade_layout(true)`. Version 0.6.0 refuses layout 3.
+
+To roll back, stop all users and restore the verified layout-2 copy before
+reopening with 0.6.0. Isolate queued commands, old authority holders and
+policy issuers from the abandoned history. Repair forward to retain writes
+made after the upgrade. [Storage and recovery](README.md#stream-policy-and-rollback)
+
 ## [0.6.0](https://github.com/devrandom-labs/mnesis/compare/mnesis-fjall-v0.5.3...mnesis-fjall-v0.6.0) - 2026-12-04
 
 ### Added

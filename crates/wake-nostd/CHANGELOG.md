@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/devrandom-labs/mnesis/compare/mnesis-wake-nostd-v0.6.0...mnesis-wake-nostd-v0.7.0) - 2026-12-04
+
+Updated the store dependency to `mnesis-store` 0.7.0.
+
 ## [0.6.0](https://github.com/devrandom-labs/mnesis/compare/mnesis-wake-nostd-v0.5.3...mnesis-wake-nostd-v0.6.0) - 2026-12-04
 
 ### Other

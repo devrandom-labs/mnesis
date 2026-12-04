@@ -8,7 +8,7 @@ Store adapters (`mnesis-fjall`, `mnesis-postgres`, `mnesis-inmemory`) delegate t
 
 ```toml
 [dependencies]
-mnesis-wake = "0.1"
+mnesis-wake = "0.7"
 ```
 
 You rarely construct it directly — an adapter owns a `StreamNotifiers` and exposes wake through its `WakeSource` impl.

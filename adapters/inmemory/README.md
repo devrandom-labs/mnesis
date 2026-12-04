@@ -10,7 +10,7 @@ It is also `mnesis-store`'s own test fixture (via a path-only dev-dependency), s
 
 ```toml
 [dependencies]
-mnesis-inmemory = "0.3.1"
+mnesis-inmemory = "0.7"
 ```
 
 ```rust

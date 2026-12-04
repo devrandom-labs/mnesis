@@ -8,7 +8,7 @@ Optional and executor-dependent. The primary device model is **append-and-sync**
 
 ```toml
 [dependencies]
-mnesis-wake-nostd = "0.1"
+mnesis-wake-nostd = "0.7"
 ```
 
 Builds for `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`.

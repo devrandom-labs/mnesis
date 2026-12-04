@@ -8,7 +8,7 @@ Add as a **dev-dependency** and invoke the macros over a factory that yields a f
 
 ```toml
 [dev-dependencies]
-mnesis-store-testing = "0.1"
+mnesis-store-testing = "0.7"
 ```
 
 ```rust
