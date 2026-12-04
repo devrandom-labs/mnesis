@@ -19,9 +19,11 @@ use mnesis_store::inbox::{
 };
 use mnesis_store::{Payload, PendingBatch, RawEventStore, SchemaVersion, StreamKey};
 use sqlx::PgPool;
+use sqlx::postgres::PgConnectOptions;
 use std::num::NonZeroU64;
 use tokio::time::{Duration, timeout};
 
+#[derive(Debug)]
 enum Writer {
     Raw,
     #[cfg(feature = "import")]
@@ -77,7 +79,7 @@ async fn waiter(pool: &PgPool, blocker: i32, event: &str) -> i32 {
             let pid: Option<i32> = sqlx::query_scalar(
                 "SELECT a.pid FROM pg_catalog.pg_stat_activity a WHERE a.datname = current_database() \
                  AND $1 = ANY(pg_catalog.pg_blocking_pids(a.pid)) AND a.wait_event_type = 'Lock' \
-                 AND a.wait_event = $2",
+                 AND a.wait_event = $2 AND a.application_name = pg_catalog.current_setting('application_name')",
             ).bind(blocker).bind(event).fetch_optional(pool).await.unwrap();
             if let Some(waiting_pid) = pid {
                 return waiting_pid;
@@ -91,7 +93,11 @@ async fn assert_guard(writer: Writer) {
     let Ok(url) = std::env::var("DATABASE_URL") else {
         return;
     };
-    let pool = PgPool::connect(&url).await.unwrap();
+    let application = format!("mnesis-guard-{}-{writer:?}", std::process::id());
+    let options: PgConnectOptions = url.parse().unwrap();
+    let pool = PgPool::connect_with(options.application_name(&application))
+        .await
+        .unwrap();
     PostgresStore::migrate(&pool).await.unwrap();
     let store = PostgresStore::from_pool(pool.clone()).await.unwrap();
     let id: String = sqlx::query_scalar("SELECT pg_catalog.gen_random_uuid()::text")
