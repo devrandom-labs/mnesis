@@ -270,6 +270,34 @@ retains the first outcome and receipt for each stream and command ID.
 Ownership changes and command writes take an exclusive transaction advisory
 lock on the stream. Ordinary appends and imports take shared locks before
 reading heads and continue to compete through the event version constraint.
+
+### Stream policy
+
+`mnesis_store::inbox::PolicyInbox` uses migration 7 and the same exclusive
+stream lock as command writes. Each combined read uses one repeatable-read
+snapshot. A policy row holds a revision and up to 4,096 opaque bytes. The policy
+byte budget includes the binary key, value and 32 bytes for scalar fields.
+The receipt retains its existing byte budget. A fingerprint mismatch withholds
+the outcome and receipt.
+
+Combined readers need `SELECT` on `mnesis.keys`, `mnesis.authorities`,
+`mnesis.events` and `mnesis.inbox_policies`, alongside runtime-open grants.
+Keyed reads also need `SELECT` on `mnesis.commands`. Guarded writers add policy
+`SELECT` to the command writer grants. Issuers need `SELECT, INSERT,
+UPDATE (revision, value)` on `mnesis.inbox_policies`, plus normal key `INSERT`
+and key sequence `USAGE` for initialization.
+
+For a schema-6 upgrade, stop old clients, verify a physical backup with the
+required WAL, and run `PostgresStore::migrate` using the administrative pool.
+Resume with binaries that accept schema 7. The old runtime rejects schema 7.
+Existing clients using legacy inbox operations keep their grant profile.
+
+After a lost policy commit reply, read the current revision and value to
+reconcile. A coherent physical backup carries policy, authority and receipts.
+For rollback, stop clients, restore the verified schema-6 copy, and reopen
+with 0.6.0. Isolate queued commands, old authority holders and policy issuers
+from the abandoned history before resuming. To retain later writes, repair
+forward.
 Unrelated streams can proceed concurrently. A lock-hash collision can make
 two streams wait for each other. Their IDs and records are always compared
 exactly. Outcomes count the stream ID, command ID, fingerprint, payload and the

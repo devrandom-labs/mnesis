@@ -53,7 +53,7 @@ async fn validate(connection: &mut PgConnection) -> Result<History, PostgresErro
     Ok(history)
 }
 
-async fn validate_current(connection: &mut PgConnection) -> Result<History, PostgresError> {
+async fn validate_migrations(connection: &mut PgConnection) -> Result<(), PostgresError> {
     let ready: bool =
         sqlx::query_scalar("SELECT pg_catalog.to_regclass('mnesis._sqlx_migrations') IS NOT NULL")
             .fetch_one(&mut *connection)
@@ -99,6 +99,11 @@ async fn validate_current(connection: &mut PgConnection) -> Result<History, Post
             "migration version, checksum or completion differs; use a compatible binary or repair the upgrade",
         ));
     }
+    Ok(())
+}
+
+async fn validate_current(connection: &mut PgConnection) -> Result<History, PostgresError> {
+    validate_migrations(connection).await?;
     validate_shape(connection, "mnesis.events").await?;
     let snapshots: bool = sqlx::query_scalar(include_str!("snapshot.sql"))
         .fetch_one(&mut *connection)
@@ -125,6 +130,15 @@ async fn validate_current(connection: &mut PgConnection) -> Result<History, Post
     if !inbox {
         return Err(incompatible(
             "command outcome or authority storage differs from the required schema",
+        ));
+    }
+    let policies: bool = sqlx::query_scalar(include_str!("policy.sql"))
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(PostgresError::Sqlx)?;
+    if !policies {
+        return Err(incompatible(
+            "inbox policy storage differs from the required schema",
         ));
     }
     history::load(connection).await

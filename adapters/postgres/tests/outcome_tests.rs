@@ -46,7 +46,8 @@ use mnesis_store::checkpoint::{
 use mnesis_store::envelope::{PendingBatch, PendingEnvelope, pending_envelope};
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome,
-    CommandReceipt, CommandWrite, Recording,
+    CommandReceipt, CommandWrite, PolicyChange, PolicyInbox, PolicyRevision, PolicyValue,
+    Recording,
 };
 #[cfg(feature = "projection")]
 use mnesis_store::state::AfterEventTypes;
@@ -743,7 +744,7 @@ async fn fixture() -> Option<(Proxy, PostgresStore, PgPool)> {
     sqlx::raw_sql("DROP TRIGGER IF EXISTS ssi_read ON mnesis.events; DROP TRIGGER IF EXISTS foreign_unique ON mnesis.events; DROP FUNCTION IF EXISTS mnesis.ssi_read(); DROP FUNCTION IF EXISTS mnesis.foreign_unique(); DROP SCHEMA IF EXISTS mnesis_foreign CASCADE")
         .execute(&control).await.unwrap();
     let setup = PostgresStore::from_pool(control.clone()).await.unwrap();
-    sqlx::query("TRUNCATE mnesis.commands, mnesis.authorities, mnesis.events, mnesis.snapshots, mnesis.checkpoints RESTART IDENTITY")
+    sqlx::query("TRUNCATE mnesis.inbox_policies, mnesis.commands, mnesis.authorities, mnesis.events, mnesis.snapshots, mnesis.checkpoints RESTART IDENTITY")
         .execute(&control)
         .await
         .unwrap();
@@ -942,6 +943,40 @@ async fn lost_command_commit_ack_recovers_original_outcome_and_receipt() {
     assert_eq!(replayed.receipt, receipt);
     assert!(replayed.outcome == outcome);
     assert_eq!(count(&control).await, 1);
+}
+
+#[tokio::test]
+async fn lost_policy_commit_ack_is_reconciled_by_the_current_pair() {
+    let Some((mut proxy, store, control)) = fixture().await else {
+        return;
+    };
+    let stream = StreamKey::from_slice(b"lost-policy-commit");
+    let first = PolicyRevision::new(NonZeroU64::MIN);
+    let prior = PolicyValue::from_slice(b"prior").unwrap();
+    assert_eq!(
+        store.compare_policy(&stream, None, prior).await.unwrap(),
+        PolicyChange::Applied(first)
+    );
+    let replacement = PolicyValue::from_slice(b"current").unwrap();
+    proxy.fault.send_replace(Fault::DropCommit);
+    let result = store
+        .compare_policy(&stream, Some(first), replacement.clone())
+        .await;
+    proxy.observed(Observation::Committed).await;
+    assert!(
+        matches!(result, Err(PostgresError::CommitUnknown(sqlx::Error::Io(ref cause)))
+        if cause.kind() == io::ErrorKind::UnexpectedEof)
+    );
+    drop(store);
+    drop(proxy);
+
+    let recovered = PostgresStore::from_pool(control.clone()).await.unwrap();
+    let observed = recovered.read_policy(&stream, None).await.unwrap();
+    assert!(observed.epoch.is_none() && observed.head.is_none() && observed.command.is_none());
+    let policy = observed.policy.unwrap();
+    assert_eq!(policy.revision.get(), 2);
+    assert_eq!(policy.value.as_slice(), replacement.as_slice());
+    assert_eq!(count(&control).await, 0);
 }
 
 #[tokio::test]

@@ -14,8 +14,11 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use crate::{History, Limits, PgAllPos, PostgresError, PostgresStore, durability};
 
 use super::{
-    corrupt, corrupt_value, create_key, head_version, read_head, validate_bytes, validate_sizes,
+    Append, corrupt, corrupt_value, create_key, head_version, read_head, validate_bytes,
+    validate_sizes,
 };
+
+mod policy;
 
 enum Access {
     Append,
@@ -284,6 +287,20 @@ impl CommandInbox for PostgresStore {
                 current: current.map(|owner| owner.epoch),
             });
         };
+        self.stage_command(tx, stream, (owner, None), write)
+            .await
+            .map(CommandCommit::Committed)
+    }
+}
+
+impl PostgresStore {
+    async fn stage_command(
+        &self,
+        mut tx: Transaction<'_, Postgres>,
+        stream: &StreamKey,
+        (owner, known_head): (Owner, Option<u64>),
+        write: CommandWrite<'_>,
+    ) -> Result<CommandReceipt<PgAllPos>, AppendError<PostgresError>> {
         if let Recording::Record { outcome, .. } = &write.recording {
             validate_bytes(
                 &[
@@ -297,18 +314,36 @@ impl CommandInbox for PostgresStore {
         }
         let receipt = if let Some(batch) = write.events {
             validate_sizes(stream, batch, self.inner.limits).map_err(AppendError::Store)?;
-            let position = self
-                .append_in(&mut tx, stream, write.expected, batch)
-                .await?;
+            let position = match known_head {
+                Some(head) => {
+                    self.append_at(
+                        &mut tx,
+                        Append {
+                            stream,
+                            number: Some(owner.number),
+                            observed: Version::new(head),
+                            expected: write.expected,
+                        },
+                        batch,
+                        AppendError::Store,
+                    )
+                    .await
+                }
+                None => self.append_in(&mut tx, stream, write.expected, batch).await,
+            }?;
             CommandReceipt {
                 version: Some(batch.last().version()),
                 position: Some(position),
             }
         } else {
-            let head = read_head(&mut tx, stream)
-                .await
-                .map_err(AppendError::Store)?;
-            let actual = head_version(head.as_ref(), stream).map_err(AppendError::Store)?;
+            let actual = if let Some(head) = known_head {
+                Version::new(head)
+            } else {
+                let stored = read_head(&mut tx, stream)
+                    .await
+                    .map_err(AppendError::Store)?;
+                head_version(stored.as_ref(), stream).map_err(AppendError::Store)?
+            };
             if actual != write.expected {
                 return Err(AppendError::Conflict {
                     stream_id: ErrorId::from_display(stream),
@@ -330,7 +365,7 @@ impl CommandInbox for PostgresStore {
         if receipt.position.is_some() {
             self.notify_committed(stream.as_bytes()).await;
         }
-        Ok(CommandCommit::Committed(receipt))
+        Ok(receipt)
     }
 }
 

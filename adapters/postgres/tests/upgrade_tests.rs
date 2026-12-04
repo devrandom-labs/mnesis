@@ -12,12 +12,16 @@ use mnesis_postgres::{PgAllPos, PostgresError, PostgresStore};
 #[cfg(feature = "projection")]
 use mnesis_store::checkpoint::{CheckpointHydrated, CheckpointStore};
 use mnesis_store::envelope::pending_envelope;
-use mnesis_store::inbox::{AuthorityChange, CommandCommit, CommandInbox, CommandWrite, Recording};
+use mnesis_store::inbox::{
+    AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
+    PolicyChange, PolicyInbox, PolicyRevision, PolicyValue, Recording,
+};
 use mnesis_store::{PendingBatch, RawEventStore, StreamKey};
 use sqlx::PgPool;
 use sqlx::migrate::{MigrateError, Migrator};
 #[cfg(feature = "projection")]
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU32;
+use std::num::NonZeroU64;
 
 async fn previous(version: i64) -> Option<PgPool> {
     let url = std::env::var("DATABASE_URL").ok()?;
@@ -44,6 +48,141 @@ async fn previous(version: i64) -> Option<PgPool> {
         .unwrap();
     drop(connection);
     Some(pool)
+}
+
+async fn populate_policy_predecessor(
+    pool: &PgPool,
+    id: &StreamKey,
+    key: CommandKey,
+) -> (i64, String, i64) {
+    let mut tx = pool.begin().await.unwrap();
+    let number: i64 =
+        sqlx::query_scalar("INSERT INTO mnesis.keys (value) VALUES ($1) RETURNING number")
+            .bind(id.as_bytes())
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO mnesis.authorities (stream,epoch) VALUES ($1,7)")
+        .bind(number)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (txid, sequence): (String, i64) = sqlx::query_as(
+        "INSERT INTO mnesis.events (stream_id,version,event_type,schema_version,payload) \
+         VALUES ($1,1,'old',1,'event'::bytea) RETURNING txid::text,global_seq",
+    )
+    .bind(number)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mnesis.commands (stream,id,fingerprint,schema_version,payload,version,txid,global_seq,history) \
+         SELECT $1,$2,$3,17,'old result'::bytea,1,$4::text::xid8,$5,value FROM mnesis.history",
+    ).bind(number).bind(key.id.as_slice()).bind(key.fingerprint.as_slice()).bind(&txid).bind(sequence)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    (number, txid, sequence)
+}
+
+#[tokio::test]
+async fn migration_seven_retries_on_populated_schema_six_without_changing_receipts() {
+    let Some(pool) = previous(6).await else {
+        return;
+    };
+    let id = StreamKey::from_slice(b"schema-six\x00\xff");
+    let key = CommandKey {
+        id: [2; 32],
+        fingerprint: [3; 32],
+    };
+    let (number, txid, sequence) = populate_policy_predecessor(&pool, &id, key).await;
+    assert!(matches!(
+        PostgresStore::from_pool(pool.clone()).await,
+        Err(PostgresError::Schema { .. })
+    ));
+
+    let checksums =
+        "SELECT version, success, checksum FROM mnesis._sqlx_migrations ORDER BY version";
+    let applied: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE mnesis.inbox_policies (foreign_value text); \
+                   INSERT INTO mnesis.inbox_policies VALUES ('keep')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let failed = PostgresStore::migrate(&pool).await;
+    assert!(
+        matches!(failed, Err(PostgresError::Migration(MigrateError::ExecuteMigration(ref source, 7)))
+        if source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("42P07"))
+    );
+    let after_failure: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    assert_eq!(after_failure, applied);
+    let retained: (Vec<u8>, String, i64) = sqlx::query_as(
+        "SELECT payload, txid::text, global_seq FROM mnesis.commands WHERE stream=$1",
+    )
+    .bind(number)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, (b"old result".to_vec(), txid.clone(), sequence));
+    sqlx::query("ALTER TABLE mnesis.inbox_policies RENAME TO saved_policy_collision")
+        .execute(&pool)
+        .await
+        .unwrap();
+    PostgresStore::migrate(&pool).await.unwrap();
+    let after: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    assert_eq!(&after[..applied.len()], applied.as_slice());
+    assert_eq!(after.last().map(|row| (row.0, row.1)), Some((7, true)));
+    let foreign: String =
+        sqlx::query_scalar("SELECT foreign_value FROM mnesis.saved_policy_collision")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(foreign, "keep");
+
+    assert_policy_upgrade(pool, &id, key, (&txid, sequence)).await;
+}
+
+async fn assert_policy_upgrade(
+    pool: PgPool,
+    id: &StreamKey,
+    key: CommandKey,
+    (txid, sequence): (&str, i64),
+) {
+    let store = PostgresStore::from_pool(pool.clone()).await.unwrap();
+    let observed = store.read_policy(id, Some(key)).await.unwrap();
+    assert!(observed.policy.is_none());
+    assert_eq!(observed.epoch, NonZeroU64::new(7));
+    assert_eq!(observed.head, Some(Version::INITIAL));
+    let position = PgAllPos::new(
+        store.history(),
+        txid.parse().unwrap(),
+        u64::try_from(sequence).unwrap(),
+    );
+    assert!(
+        matches!(observed.command, Some(CommandLookup::Recorded(record))
+        if record.receipt.position == Some(position) && record.receipt.version == Some(Version::INITIAL)
+        && record.outcome.schema.get() == 17 && record.outcome.payload.as_slice() == b"old result")
+    );
+    let value = PolicyValue::from_slice(b"new policy").unwrap();
+    let first = PolicyRevision::new(NonZeroU64::MIN);
+    assert_eq!(
+        store.compare_policy(id, None, value).await.unwrap(),
+        PolicyChange::Applied(first)
+    );
+    drop(store);
+    let reopened = PostgresStore::from_pool(pool).await.unwrap();
+    let policy = reopened
+        .read_policy(id, None)
+        .await
+        .unwrap()
+        .policy
+        .unwrap();
+    assert_eq!(policy.revision, first);
+    assert_eq!(policy.value.as_slice(), b"new policy");
 }
 
 #[cfg(feature = "projection")]
