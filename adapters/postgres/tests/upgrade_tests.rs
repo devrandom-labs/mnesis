@@ -237,30 +237,26 @@ async fn migration_seven_rolls_back_failed_final_validation_and_keeps_step_six()
         return;
     };
     sqlx::raw_sql(
-        "CREATE FUNCTION mnesis.add_policy_index() RETURNS trigger LANGUAGE plpgsql AS $$
+        "CREATE FUNCTION mnesis.add_policy_note() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
-             CREATE UNIQUE INDEX policy_value_uq ON mnesis.inbox_policies (value);
+             ALTER TABLE mnesis.inbox_policies ADD COLUMN note text;
              RETURN NEW;
          END;
          $$;
-         CREATE TRIGGER add_policy_index AFTER INSERT ON mnesis._sqlx_migrations
-         FOR EACH ROW WHEN (NEW.version = 7) EXECUTE FUNCTION mnesis.add_policy_index()",
+         CREATE CONSTRAINT TRIGGER add_policy_note AFTER INSERT ON mnesis._sqlx_migrations
+         DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW WHEN (NEW.version = 7) EXECUTE FUNCTION mnesis.add_policy_note()",
     )
     .execute(&pool)
     .await
     .unwrap();
 
     let failed = PostgresStore::migrate(&pool).await;
-    assert!(
-        matches!(failed, Err(PostgresError::Schema { .. })),
-        "{failed:?}"
-    );
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM mnesis._sqlx_migrations ORDER BY version")
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(applied, [1, 2, 3, 4, 5, 6]);
     let tables: (bool, bool) = sqlx::query_as(
         "SELECT pg_catalog.to_regclass('mnesis.commands') IS NOT NULL, \
                 pg_catalog.to_regclass('mnesis.inbox_policies') IS NOT NULL",
@@ -268,9 +264,14 @@ async fn migration_seven_rolls_back_failed_final_validation_and_keeps_step_six()
     .fetch_one(&pool)
     .await
     .unwrap();
+    assert!(
+        matches!(failed, Err(PostgresError::Schema { .. })),
+        "{failed:?}; applied versions: {applied:?}; tables present: {tables:?}"
+    );
+    assert_eq!(applied, [1, 2, 3, 4, 5, 6]);
     assert_eq!(tables, (true, false));
 
-    sqlx::query("DROP TRIGGER add_policy_index ON mnesis._sqlx_migrations")
+    sqlx::query("DROP TRIGGER add_policy_note ON mnesis._sqlx_migrations")
         .execute(&pool)
         .await
         .unwrap();

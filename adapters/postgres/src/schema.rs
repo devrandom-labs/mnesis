@@ -43,8 +43,9 @@ pub async fn migrate(pool: &PgPool) -> Result<(), PostgresError> {
         .run_direct(None, &mut *upgrade, false)
         .await
         .map_err(PostgresError::Migration)?;
+    durability::flush_constraints(&mut upgrade).await?;
     validate_current(&mut upgrade).await?;
-    durability::commit(upgrade).await
+    durability::commit_flushed(upgrade).await
 }
 
 pub async fn validate_pool(pool: &PgPool) -> Result<History, PostgresError> {
@@ -59,7 +60,6 @@ async fn validate(connection: &mut PgConnection) -> Result<History, PostgresErro
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await
         .map_err(PostgresError::Sqlx)?;
-    catalog_path(&mut view).await?;
     let history = validate_current(&mut view).await?;
     view.rollback().await.map_err(PostgresError::Sqlx)?;
     Ok(history)
@@ -156,6 +156,7 @@ async fn validate_predecessor(connection: &mut PgConnection) -> Result<(), Postg
 }
 
 async fn validate_current(connection: &mut PgConnection) -> Result<History, PostgresError> {
+    catalog_path(connection).await?;
     validate_migrations(connection).await?;
     validate_predecessor(connection).await?;
     let policies: bool = sqlx::query_scalar(include_str!("policy.sql"))
