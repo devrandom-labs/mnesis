@@ -33,5 +33,9 @@ mnesis_store_testing::conformance_command_inbox! {
     factory: || async { (InMemoryStore::new(), ()) },
 }
 
+mnesis_store_testing::conformance_policy_inbox! {
+    factory: || async { (InMemoryStore::new(), ()) },
+}
+
 #[path = "self_check/inbox.rs"]
 mod inbox;

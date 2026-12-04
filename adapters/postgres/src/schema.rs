@@ -190,3 +190,33 @@ fn incompatible(reason: &str) -> PostgresError {
         reason: ErrorId::from_display(&reason),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::catalog_path;
+    use sqlx::{Connection, PgConnection};
+
+    #[tokio::test]
+    async fn catalog_validation_uses_a_transaction_local_search_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return Ok(());
+        };
+        let mut connection = PgConnection::connect(&url).await?;
+        sqlx::query("SET search_path TO public")
+            .execute(&mut connection)
+            .await?;
+        let mut transaction = connection.begin().await?;
+        catalog_path(&mut transaction).await?;
+        let during: String = sqlx::query_scalar("SHOW search_path")
+            .fetch_one(&mut *transaction)
+            .await?;
+        assert_eq!(during, "pg_catalog");
+        transaction.rollback().await?;
+        let after: String = sqlx::query_scalar("SHOW search_path")
+            .fetch_one(&mut connection)
+            .await?;
+        assert_eq!(after, "public");
+        Ok(())
+    }
+}

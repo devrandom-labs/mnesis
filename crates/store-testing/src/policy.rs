@@ -83,8 +83,11 @@ async fn assert_stale_fingerprint<S: PolicyInbox>(
         .commit_guarded(stream, Some(revision), write)
         .await
         .expect("stale policy");
-    assert!(matches!(result, GuardedCommit::StalePolicy(observed)
-        if matches!(observed.command, Some(CommandLookup::FingerprintMismatch))));
+    assert!(
+        matches!(result, GuardedCommit::StalePolicy(observed)
+        if matches!(observed.command, Some(CommandLookup::FingerprintMismatch))),
+        "stale lookup must distinguish a different fingerprint"
+    );
 }
 
 /// A prepared append or rejection and a policy replacement agree on one
@@ -172,7 +175,7 @@ where
         }
         assert_eq!(drain_all(&store, None).await, before);
         // A hint from an earlier append can still be in flight on PostgreSQL.
-        if !commit_first || !events {
+        if head.is_none() {
             assert!(wake.now_or_never().is_none());
         }
     }
@@ -252,7 +255,10 @@ async fn record_wins<S: PolicyInbox + WakeSource>(store: &S, append: bool, legac
     ));
     assert_eq!(drain_all(store, None).await, before);
     if !append {
-        assert!(wake.now_or_never().is_none());
+        assert!(
+            wake.now_or_never().is_none(),
+            "eventless replay must leave the wake pending"
+        );
     }
 }
 
@@ -283,7 +289,10 @@ async fn omit_wins<S: PolicyInbox>(store: &S, append: bool) {
         .await
         .expect("read after Omit");
     assert_eq!(view.head, initial.version);
-    assert!(matches!(view.command, Some(CommandLookup::Missing)));
+    assert!(
+        matches!(view.command, Some(CommandLookup::Missing)),
+        "omitted result must leave the command ID available"
+    );
     let later = store
         .commit_guarded(
             &stream,
@@ -410,7 +419,8 @@ where
         .await
         .expect("regression before replay");
     assert!(
-        matches!(regression, GuardedCommit::HeadRegressed { actual } if actual == Version::new(1))
+        matches!(regression, GuardedCommit::HeadRegressed { actual } if actual == Version::new(1)),
+        "regression must report the observed head"
     );
     let legacy = store
         .commit_command(&stream, write(first, None, None, command, b"different"))
@@ -441,7 +451,8 @@ async fn check_conflicts<S: PolicyInbox>(
         .await;
     assert!(
         matches!(forward, Err(AppendError::Conflict { expected: None, actual, .. })
-        if actual == Version::new(1))
+        if actual == Version::new(1)),
+        "forward conflict must report the observed head"
     );
     let invalid = store
         .commit_guarded(stream, Some(revision), proposed(Version::new(1)))
@@ -554,7 +565,7 @@ where
             .await
             .expect("read winner")
             .policy
-            .expect("policy");
+            .expect("read winner must return the installed policy");
         assert_eq!(observed.revision, revision);
         assert_eq!(observed.value.as_slice(), winner);
         current = Some(revision);

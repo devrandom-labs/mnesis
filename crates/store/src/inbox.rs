@@ -190,6 +190,9 @@ mod tests {
                 .map(|error| error.actual),
             Some(MAX_POLICY_BYTES + 1)
         );
+        for raw in [NonZeroU64::MIN, NonZeroU64::MAX] {
+            assert_eq!(PolicyRevision::new(raw).get(), raw.get());
+        }
         let first = PolicyRevision::new(NonZeroU64::MIN);
         assert_eq!(
             PolicyChange::compare(None, None),
