@@ -39,3 +39,24 @@ SELECT
         SELECT FROM pg_catalog.pg_constraint c WHERE c.conrelid=f.rel AND c.confrelid=f.target
         AND c.contype='f' AND c.conkey=ARRAY[f.pos]::smallint[] AND c.confkey=ARRAY[1]::smallint[]
         AND c.confupdtype='a' AND c.confdeltype='a' AND c.convalidated AND NOT c.condeferrable))
+    AND (SELECT count(*) FROM pg_catalog.pg_attribute, tables
+         WHERE attrelid IN (authority,command) AND attnum > 0 AND NOT attisdropped) = 11
+    AND (SELECT count(*) FROM pg_catalog.pg_constraint c, tables,
+         (VALUES
+          ('authorities_epoch_check', 'CHECK (((epoch >= (1)::numeric) AND (epoch <= ''18446744073709551615''::numeric)))'),
+          ('commands_check', 'CHECK (((txid IS NULL) = (global_seq IS NULL)))'),
+          ('commands_check1', 'CHECK (((history IS NULL) = (global_seq IS NULL)))'),
+          ('commands_check2', 'CHECK (((global_seq IS NULL) OR (version IS NOT NULL)))'),
+          ('commands_fingerprint_check', 'CHECK ((octet_length(fingerprint) = 32))'),
+          ('commands_global_seq_check', 'CHECK ((global_seq > 0))'),
+          ('commands_id_check', 'CHECK ((octet_length(id) = 32))'),
+          ('commands_schema_version_check', 'CHECK (((schema_version >= 1) AND (schema_version <= ''4294967295''::bigint)))'),
+          ('commands_version_check', 'CHECK (((version >= (1)::numeric) AND (version <= ''18446744073709551615''::numeric)))')
+         ) expected(name, definition)
+         WHERE c.conrelid = CASE WHEN expected.name='authorities_epoch_check' THEN authority ELSE command END
+         AND c.contype='c' AND c.convalidated AND c.conname=expected.name
+         AND pg_catalog.pg_get_constraintdef(c.oid)=expected.definition) = 9
+    AND NOT EXISTS (SELECT FROM pg_catalog.pg_trigger t, tables
+                    WHERE t.tgrelid IN (authority,command) AND NOT t.tgisinternal)
+    AND NOT EXISTS (SELECT FROM pg_catalog.pg_rewrite r, tables
+                    WHERE r.ev_class IN (authority,command))

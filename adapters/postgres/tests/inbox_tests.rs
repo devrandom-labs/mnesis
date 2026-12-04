@@ -17,7 +17,8 @@ use mnesis_store::inbox::{
 };
 use mnesis_store::{Payload, PendingBatch, SchemaVersion, StreamKey, Version, pending_envelope};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::error::DatabaseError;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 async fn fixture() -> Option<PgPool> {
     let url = std::env::var("DATABASE_URL").ok()?;
@@ -26,9 +27,7 @@ async fn fixture() -> Option<PgPool> {
     Some(admin)
 }
 
-#[tokio::test]
-async fn restricted_writer_recovers_original_receipt_after_reopen_and_cannot_rewrite_it() {
-    let Some(admin) = fixture().await else { return };
+async fn writer(admin: &PgPool) -> PgConnectOptions {
     sqlx::raw_sql(
         "TRUNCATE mnesis.commands, mnesis.authorities, mnesis.events; \
          CREATE ROLE mnesis_command_writer LOGIN; \
@@ -37,12 +36,18 @@ async fn restricted_writer_recovers_original_receipt_after_reopen_and_cannot_rew
          GRANT SELECT, INSERT ON mnesis.keys, mnesis.events, mnesis.commands TO mnesis_command_writer; \
          GRANT SELECT, INSERT, UPDATE (epoch) ON mnesis.authorities TO mnesis_command_writer; \
          GRANT USAGE ON SEQUENCE mnesis.keys_number_seq, mnesis.events_global_seq_seq TO mnesis_command_writer"
-    ).execute(&admin).await.unwrap();
-    let options = admin
+    ).execute(admin).await.unwrap();
+    admin
         .connect_options()
         .as_ref()
         .clone()
-        .username("mnesis_command_writer");
+        .username("mnesis_command_writer")
+}
+
+#[tokio::test]
+async fn restricted_writer_recovers_original_receipt_after_reopen_and_cannot_rewrite_it() {
+    let Some(admin) = fixture().await else { return };
+    let options = writer(&admin).await;
     let pool = PgPoolOptions::new()
         .connect_with(options.clone())
         .await
@@ -108,7 +113,10 @@ async fn restricted_writer_recovers_original_receipt_after_reopen_and_cannot_rew
     ] {
         let error = sqlx::raw_sql(statement).execute(&fresh).await.unwrap_err();
         assert_eq!(
-            error.as_database_error().and_then(|e| e.code()).as_deref(),
+            error
+                .as_database_error()
+                .and_then(DatabaseError::code)
+                .as_deref(),
             Some("42501")
         );
     }
@@ -133,4 +141,27 @@ async fn runtime_open_refuses_a_command_ledger_without_its_scoped_primary_key() 
         .await
         .unwrap();
     assert!(matches!(opened, Err(PostgresError::Schema { .. })));
+}
+
+#[tokio::test]
+async fn runtime_open_refuses_custom_command_triggers_and_authority_rules() {
+    let Some(admin) = fixture().await else { return };
+    sqlx::raw_sql("CREATE FUNCTION mnesis.command_witness() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+                   CREATE TRIGGER witness BEFORE INSERT ON mnesis.commands FOR EACH ROW EXECUTE FUNCTION mnesis.command_witness()")
+        .execute(&admin).await.unwrap();
+    let with_trigger = PostgresStore::from_pool(admin.clone()).await;
+    sqlx::raw_sql(
+        "DROP TRIGGER witness ON mnesis.commands; DROP FUNCTION mnesis.command_witness(); \
+                   CREATE RULE witness AS ON UPDATE TO mnesis.authorities DO ALSO SELECT 1",
+    )
+    .execute(&admin)
+    .await
+    .unwrap();
+    let with_rule = PostgresStore::from_pool(admin.clone()).await;
+    sqlx::query("DROP RULE witness ON mnesis.authorities")
+        .execute(&admin)
+        .await
+        .unwrap();
+    assert!(matches!(with_trigger, Err(PostgresError::Schema { .. })));
+    assert!(matches!(with_rule, Err(PostgresError::Schema { .. })));
 }

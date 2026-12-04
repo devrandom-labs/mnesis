@@ -14,8 +14,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use crate::{History, Limits, PgAllPos, PostgresError, PostgresStore, durability};
 
 use super::{
-    append_error, corrupt, corrupt_value, create_key, head_version, insert_run,
-    postgres_validation_err, read_head, validate_bytes, validate_sizes,
+    corrupt, corrupt_value, create_key, head_version, read_head, validate_bytes, validate_sizes,
 };
 
 enum Access {
@@ -65,12 +64,18 @@ async fn transaction(
     Ok(tx)
 }
 
+#[derive(Clone, Copy)]
+struct Owner {
+    number: i64,
+    epoch: NonZeroU64,
+}
+
 async fn authority(
     conn: &mut PgConnection,
     stream: &StreamKey,
-) -> Result<Option<NonZeroU64>, PostgresError> {
-    let current: Option<String> = sqlx::query_scalar(
-        "SELECT a.epoch::text FROM mnesis.authorities a JOIN mnesis.keys k ON k.number=a.stream \
+) -> Result<Option<Owner>, PostgresError> {
+    let current: Option<(i64,String)> = sqlx::query_as(
+        "SELECT a.stream, a.epoch::text FROM mnesis.authorities a JOIN mnesis.keys k ON k.number OPERATOR(pg_catalog.=) a.stream \
          WHERE k.value OPERATOR(pg_catalog.=) $1",
     )
     .bind(stream.as_bytes())
@@ -78,9 +83,11 @@ async fn authority(
     .await
     .map_err(PostgresError::Sqlx)?;
     current
-        .map(|raw| {
-            raw.parse()
-                .map_err(|e| corrupt_value(ErrorId::from_display(stream), &e))
+        .map(|(number, raw)| {
+            let epoch = raw
+                .parse()
+                .map_err(|e| corrupt_value(ErrorId::from_display(stream), &e))?;
+            Ok(Owner { number, epoch })
         })
         .transpose()
 }
@@ -158,17 +165,14 @@ async fn lookup(
     history: History,
 ) -> Result<CommandLookup<PgAllPos>, PostgresError> {
     let limit = i64::from(limits.bytes.get());
-    let row = sqlx::query_as::<_,Record>(
-        "SELECT c.fingerprint = $3 AS matches, c.schema_version, c.version::text, \
-         c.txid::text, c.global_seq, c.history, \
-         pg_catalog.octet_length(k.value)::bigint + pg_catalog.octet_length(c.payload)::bigint + 96 AS bytes, \
-         CASE WHEN c.fingerprint = $3 AND pg_catalog.octet_length(k.value)::bigint \
-         + pg_catalog.octet_length(c.payload)::bigint + 96 <= $4 THEN c.payload END AS payload \
-         FROM mnesis.commands c JOIN mnesis.keys k ON k.number=c.stream \
-         WHERE k.value OPERATOR(pg_catalog.=) $1 AND c.id=$2",
-    )
-    .bind(stream.as_bytes()).bind(key.id.as_slice()).bind(key.fingerprint.as_slice()).bind(limit)
-    .fetch_optional(conn).await.map_err(PostgresError::Sqlx)?;
+    let row = sqlx::query_as::<_, Record>(include_str!("command_lookup.sql"))
+        .bind(stream.as_bytes())
+        .bind(key.id.as_slice())
+        .bind(key.fingerprint.as_slice())
+        .bind(limit)
+        .fetch_optional(conn)
+        .await
+        .map_err(PostgresError::Sqlx)?;
     row.map_or(Ok(CommandLookup::Missing), |r| {
         r.lookup(stream, limit, history)
     })
@@ -186,16 +190,23 @@ async fn record(
         .map(|p| i64::try_from(p.seq()))
         .transpose()
         .map_err(|e| PostgresError::SizeOverflow { source: Some(e) })?;
-    sqlx::query(
+    let written: bool = sqlx::query_scalar(
         "INSERT INTO mnesis.commands (stream,id,fingerprint,schema_version,payload,version,txid,global_seq,history) \
-         VALUES ($1,$2,$3,$4,$5,$6::text::numeric,$7::text::xid8,$8,$9)",
+         VALUES ($1,$2,$3,$4,$5,$6::text::numeric,$7::text::xid8,$8,$9) \
+         RETURNING stream OPERATOR(pg_catalog.=) $1 AND id OPERATOR(pg_catalog.=) $2 \
+         AND fingerprint OPERATOR(pg_catalog.=) $3",
     )
     .bind(number).bind(key.id.as_slice()).bind(key.fingerprint.as_slice())
     .bind(i64::from(outcome.schema.get())).bind(outcome.payload.as_slice())
     .bind(receipt.version.map(|v|v.as_u64().to_string()))
     .bind(receipt.position.map(|p|p.txid().to_string())).bind(seq)
     .bind(receipt.position.map(|p| *p.history().as_bytes()))
-    .execute(conn).await.map_err(PostgresError::Sqlx)?;
+    .fetch_one(conn).await.map_err(PostgresError::Sqlx)?;
+    if !written {
+        return Err(PostgresError::Schema {
+            reason: ErrorId::from_display(&"command insert returned a different identity"),
+        });
+    }
     Ok(())
 }
 
@@ -208,18 +219,29 @@ impl CommandInbox for PostgresStore {
         validate_bytes(&[stream.as_bytes().len()], self.inner.limits)?;
         let mut tx = transaction(self, stream).await?;
         let current = authority(&mut tx, stream).await?;
-        let change = AuthorityChange::compare(current, expected);
+        let change = AuthorityChange::compare(current.map(|owner| owner.epoch), expected);
         if let AuthorityChange::Advanced(epoch) = change {
-            let number = create_key(&mut tx, stream).await?;
-            sqlx::query(
+            let number = match current {
+                Some(owner) => owner.number,
+                None => create_key(&mut tx, stream).await?,
+            };
+            let written: bool = sqlx::query_scalar(
                 "INSERT INTO mnesis.authorities (stream,epoch) VALUES ($1,$2::text::numeric) \
-                          ON CONFLICT (stream) DO UPDATE SET epoch=EXCLUDED.epoch",
+                          ON CONFLICT (stream) DO UPDATE SET epoch=EXCLUDED.epoch \
+                          RETURNING stream OPERATOR(pg_catalog.=) $1 AND epoch OPERATOR(pg_catalog.=) $2::text::numeric",
             )
             .bind(number)
             .bind(epoch.to_string())
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await
             .map_err(PostgresError::Sqlx)?;
+            if !written {
+                return Err(PostgresError::Schema {
+                    reason: ErrorId::from_display(
+                        &"authority write returned a different identity or epoch",
+                    ),
+                });
+            }
             durability::commit(tx).await?;
         }
         Ok(change)
@@ -257,19 +279,11 @@ impl CommandInbox for PostgresStore {
         let current = authority(&mut tx, stream)
             .await
             .map_err(AppendError::Store)?;
-        if current != Some(write.epoch) {
-            return Ok(CommandCommit::StaleAuthority { current });
-        }
-        let head = read_head(&mut tx, stream)
-            .await
-            .map_err(AppendError::Store)?;
-        let actual = head_version(head.as_ref(), stream).map_err(AppendError::Store)?;
-        let (number, _) = head.ok_or_else(|| {
-            AppendError::Store(corrupt(
-                ErrorId::from_display(stream),
-                "missing authority stream",
-            ))
-        })?;
+        let Some(owner) = current.filter(|owner| owner.epoch == write.epoch) else {
+            return Ok(CommandCommit::StaleAuthority {
+                current: current.map(|owner| owner.epoch),
+            });
+        };
         if let Recording::Record { outcome, .. } = &write.recording {
             validate_bytes(
                 &[
@@ -283,21 +297,18 @@ impl CommandInbox for PostgresStore {
         }
         let receipt = if let Some(batch) = write.events {
             validate_sizes(stream, batch, self.inner.limits).map_err(AppendError::Store)?;
-            mnesis_store::store::validate_append_versions(
-                actual.map_or(0, Version::as_u64),
-                write.expected,
-                batch,
-                stream,
-            )
-            .map_err(|e| postgres_validation_err(stream, &e))?;
-            let (txid, seq) = insert_run(&mut tx, stream, number, batch)
-                .await
-                .map_err(|e| append_error(stream, write.expected, e))?;
+            let position = self
+                .append_in(&mut tx, stream, write.expected, batch)
+                .await?;
             CommandReceipt {
                 version: Some(batch.last().version()),
-                position: Some(PgAllPos::new(self.history(), txid, seq)),
+                position: Some(position),
             }
         } else {
+            let head = read_head(&mut tx, stream)
+                .await
+                .map_err(AppendError::Store)?;
+            let actual = head_version(head.as_ref(), stream).map_err(AppendError::Store)?;
             if actual != write.expected {
                 return Err(AppendError::Conflict {
                     stream_id: ErrorId::from_display(stream),
@@ -311,7 +322,7 @@ impl CommandInbox for PostgresStore {
             }
         };
         if let Recording::Record { key, outcome } = write.recording {
-            record(&mut tx, number, key, &outcome, receipt)
+            record(&mut tx, owner.number, key, &outcome, receipt)
                 .await
                 .map_err(AppendError::Store)?;
         }
