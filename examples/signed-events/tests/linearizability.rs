@@ -13,12 +13,12 @@
 use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
+use getrandom::{SysRng, rand_core::UnwrapErr};
 use mnesis::Version;
 use mnesis_example_signed_events::domain::{Incept, RegisterId, SignedRegister, SubmitSet};
 use mnesis_fjall::FjallStore;
 use mnesis_store::store::RawEventStore;
 use mnesis_store::{CommandRepository, Repository};
-use rand_core::OsRng;
 use tokio::sync::Barrier;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -30,7 +30,7 @@ async fn concurrent_sets_conflict_and_leave_one_unbroken_chain() {
         .into_store();
     let repo = Arc::new(store.repository::<SignedRegister>().json().build());
 
-    let signing_key = Arc::new(SigningKey::generate(&mut OsRng));
+    let signing_key = Arc::new(SigningKey::generate(&mut UnwrapErr(SysRng)));
     let id = RegisterId::from_pubkey(&signing_key.verifying_key().to_bytes());
 
     // Incept first so both writers race the *same* v1 → v2 transition.

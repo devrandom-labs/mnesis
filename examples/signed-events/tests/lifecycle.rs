@@ -12,6 +12,7 @@
 use std::path::Path;
 
 use ed25519_dalek::SigningKey;
+use getrandom::{SysRng, rand_core::UnwrapErr};
 use mnesis::Version;
 use mnesis_example_signed_events::domain::{
     Incept, RegisterEvent, RegisterId, SignedRegister, SubmitSet,
@@ -19,7 +20,6 @@ use mnesis_example_signed_events::domain::{
 use mnesis_fjall::FjallStore;
 use mnesis_store::store::{RawEventStore, Store};
 use mnesis_store::{CommandRepository, Execution, Repository};
-use rand_core::OsRng;
 
 fn reopen(path: &Path) -> Store<FjallStore> {
     FjallStore::builder(path).open().unwrap().into_store()
@@ -30,7 +30,7 @@ async fn reopen_resumes_the_chain_and_continues_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
 
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let id = RegisterId::from_pubkey(&signing_key.verifying_key().to_bytes());
 
     // First open: incept + two sets, then await complete engine shutdown.
