@@ -8,7 +8,9 @@
 //! private application data. Authorize callers before exposing these methods.
 //! Ownership transfers preserve records. Event-only exports contain neither
 //! ownership nor receipts. To recover both, restore a consistent backup of the
-//! entire backing store. In-memory records live for the store instance.
+//! entire backing store. Before reopening a restored history, isolate writers
+//! that still hold epochs from the abandoned history. In-memory records live
+//! for the store instance.
 
 use core::future::Future;
 use core::num::NonZeroU64;
@@ -108,7 +110,8 @@ pub enum CommandCommit<P> {
 pub enum AuthorityChange {
     /// The new epoch was installed.
     Advanced(NonZeroU64),
-    /// Another owner already advanced the epoch.
+    /// The observed epoch differs from the caller's expectation. This reports
+    /// current state without granting ownership to the caller.
     Mismatch { current: Option<NonZeroU64> },
     /// All epochs have been used. Never wrap back to a valid old epoch.
     Exhausted,
