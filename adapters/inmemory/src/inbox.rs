@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use mnesis::ErrorId;
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandReceipt,
-    CommandWrite, RecordedCommand, Recording,
+    CommandWrite, GuardedCommit, GuardedWrite, Policy, PolicyChange, PolicyInbox, PolicyRead,
+    PolicyRevision, PolicyValue, RecordedCommand, Recording,
 };
 use mnesis_store::{AppendError, StreamKey};
 
@@ -19,6 +20,7 @@ struct CommandRecord {
 pub struct Inbox {
     epochs: HashMap<StreamKey, NonZeroU64>,
     records: HashMap<StreamKey, HashMap<[u8; 32], CommandRecord>>,
+    policies: HashMap<StreamKey, Policy>,
 }
 
 impl Inbox {
@@ -38,6 +40,19 @@ impl Inbox {
 }
 
 impl Inner {
+    fn read_policy(
+        &self,
+        stream: &StreamKey,
+        key: Option<CommandKey>,
+    ) -> Result<PolicyRead<InMemoryAllPos>, InMemoryStoreError> {
+        Ok(PolicyRead {
+            epoch: self.inbox.epochs.get(stream).copied(),
+            head: self.stream_version(stream)?,
+            policy: self.inbox.policies.get(stream).cloned(),
+            command: key.map(|command| self.inbox.lookup(stream, command)),
+        })
+    }
+
     fn commit_command(
         &mut self,
         stream: &StreamKey,
@@ -58,6 +73,15 @@ impl Inner {
             return Ok(CommandCommit::StaleAuthority { current });
         }
 
+        self.stage_command(stream, write)
+            .map(CommandCommit::Committed)
+    }
+
+    fn stage_command(
+        &mut self,
+        stream: &StreamKey,
+        write: CommandWrite<'_>,
+    ) -> Result<CommandReceipt<InMemoryAllPos>, AppendError<InMemoryStoreError>> {
         let receipt = if let Some(events) = write.events {
             CommandReceipt {
                 position: Some(self.append(stream, write.expected, events)?),
@@ -91,7 +115,73 @@ impl Inner {
                     },
                 );
         }
-        Ok(CommandCommit::Committed(receipt))
+        Ok(receipt)
+    }
+
+    fn commit_guarded(
+        &mut self,
+        stream: &StreamKey,
+        expected_policy: Option<PolicyRevision>,
+        write: GuardedWrite<'_>,
+    ) -> Result<GuardedCommit<InMemoryAllPos>, AppendError<InMemoryStoreError>> {
+        let revision = self
+            .inbox
+            .policies
+            .get(stream)
+            .map(|policy| policy.revision);
+        if revision != expected_policy {
+            return self
+                .read_policy(stream, Some(write.key))
+                .map(GuardedCommit::StalePolicy)
+                .map_err(AppendError::Store);
+        }
+        let current = self.inbox.epochs.get(stream).copied();
+        if current != Some(write.epoch) {
+            return Ok(GuardedCommit::Checked(CommandCommit::StaleAuthority {
+                current,
+            }));
+        }
+        let actual = self.stream_version(stream).map_err(AppendError::Store)?;
+        if actual < write.expected {
+            return Ok(GuardedCommit::HeadRegressed { actual });
+        }
+        let result = match self.inbox.lookup(stream, write.key) {
+            CommandLookup::Recorded(record) => CommandCommit::Replayed(record),
+            CommandLookup::FingerprintMismatch => CommandCommit::FingerprintMismatch,
+            CommandLookup::Missing => {
+                if actual != write.expected {
+                    return Err(AppendError::Conflict {
+                        stream_id: ErrorId::from_display(stream),
+                        expected: write.expected,
+                        actual,
+                    });
+                }
+                let recording = write
+                    .record
+                    .map_or(Recording::Omit, |outcome| Recording::Record {
+                        key: write.key,
+                        outcome,
+                    });
+                CommandCommit::Committed(self.stage_command(
+                    stream,
+                    CommandWrite {
+                        epoch: write.epoch,
+                        expected: write.expected,
+                        events: write.events,
+                        recording,
+                    },
+                )?)
+            }
+        };
+        Ok(GuardedCommit::Checked(result))
+    }
+}
+
+impl InMemoryStore {
+    fn wake_command(&self, stream: &StreamKey, result: &CommandCommit<InMemoryAllPos>) {
+        if matches!(result, CommandCommit::Committed(receipt) if receipt.position.is_some()) {
+            self.notifiers.wake(stream.as_ref());
+        }
     }
 }
 
@@ -124,8 +214,56 @@ impl CommandInbox for InMemoryStore {
         write: CommandWrite<'_>,
     ) -> Result<CommandCommit<InMemoryAllPos>, AppendError<InMemoryStoreError>> {
         let result = self.inner.lock().await.commit_command(stream, write)?;
-        if matches!(&result, CommandCommit::Committed(receipt) if receipt.position.is_some()) {
-            self.notifiers.wake(stream.as_ref());
+        self.wake_command(stream, &result);
+        Ok(result)
+    }
+}
+
+impl PolicyInbox for InMemoryStore {
+    async fn read_policy(
+        &self,
+        stream: &StreamKey,
+        key: Option<CommandKey>,
+    ) -> Result<PolicyRead<InMemoryAllPos>, InMemoryStoreError> {
+        self.inner.lock().await.read_policy(stream, key)
+    }
+
+    async fn compare_policy(
+        &self,
+        stream: &StreamKey,
+        expected: Option<PolicyRevision>,
+        value: PolicyValue,
+    ) -> Result<PolicyChange, InMemoryStoreError> {
+        let mut guard = self.inner.lock().await;
+        let current = guard
+            .inbox
+            .policies
+            .get(stream)
+            .map(|policy| policy.revision);
+        let change = PolicyChange::compare(current, expected);
+        if let PolicyChange::Applied(revision) = change {
+            guard
+                .inbox
+                .policies
+                .insert(stream.clone(), Policy { revision, value });
+        }
+        drop(guard);
+        Ok(change)
+    }
+
+    async fn commit_guarded(
+        &self,
+        stream: &StreamKey,
+        expected_policy: Option<PolicyRevision>,
+        write: GuardedWrite<'_>,
+    ) -> Result<GuardedCommit<InMemoryAllPos>, AppendError<InMemoryStoreError>> {
+        let result = self
+            .inner
+            .lock()
+            .await
+            .commit_guarded(stream, expected_policy, write)?;
+        if let GuardedCommit::Checked(commit) = &result {
+            self.wake_command(stream, commit);
         }
         Ok(result)
     }

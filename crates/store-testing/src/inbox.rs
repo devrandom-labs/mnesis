@@ -18,25 +18,25 @@ use crate::row::{
     ConformanceRow, append_event, append_rows, drain_all, drain_stream, envelope_for,
 };
 
-const fn key(id: u8, fingerprint: u8) -> CommandKey {
+pub(crate) const fn key(id: u8, fingerprint: u8) -> CommandKey {
     CommandKey {
         id: [id; 32],
         fingerprint: [fingerprint; 32],
     }
 }
 
-fn event(version: u64) -> PendingEnvelope {
+pub(crate) fn event(version: u64) -> PendingEnvelope {
     envelope_for(&ConformanceRow::new(version, "command", vec![42]))
 }
 
-fn outcome(data: &'static [u8]) -> CommandOutcome {
+pub(crate) fn outcome(data: &'static [u8]) -> CommandOutcome {
     CommandOutcome {
         schema: SchemaVersion::INITIAL,
         payload: Payload::from_bytes(Bytes::from_static(data)).expect("short fixture"),
     }
 }
 
-fn write<'a>(
+pub(crate) fn write<'a>(
     epoch: NonZeroU64,
     expected: Option<Version>,
     envelope: Option<&'a PendingEnvelope>,
@@ -54,7 +54,7 @@ fn write<'a>(
     }
 }
 
-async fn advance<S: CommandInbox>(
+pub(crate) async fn advance<S: CommandInbox>(
     store: &S,
     stream: &StreamKey,
     expected: Option<NonZeroU64>,
@@ -69,7 +69,7 @@ async fn advance<S: CommandInbox>(
     epoch
 }
 
-fn committed<P>(result: CommandCommit<P>) -> CommandReceipt<P> {
+pub(crate) fn committed<P>(result: CommandCommit<P>) -> CommandReceipt<P> {
     let CommandCommit::Committed(receipt) = result else {
         panic!("first commit must succeed")
     };

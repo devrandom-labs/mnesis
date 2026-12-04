@@ -25,3 +25,7 @@ mnesis_store_testing::conformance_snapshot! {
 mnesis_store_testing::conformance_command_inbox! {
     factory: || async { (InMemoryStore::new(), ()) },
 }
+
+mnesis_store_testing::conformance_policy_inbox! {
+    factory: || async { (InMemoryStore::new(), ()) },
+}
