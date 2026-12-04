@@ -89,17 +89,30 @@ async fn waiter(pool: &PgPool, blocker: i32, event: &str) -> i32 {
     }).await.expect("database must show the expected blocking transaction")
 }
 
+async fn session(options: PgConnectOptions, search_path: &str) -> PgPool {
+    let pool = PgPool::connect_with(options.options([("search_path", search_path)]))
+        .await
+        .unwrap();
+    let configured: String = sqlx::query_scalar("SHOW search_path")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(configured, search_path);
+    pool
+}
+
 async fn assert_guard(writer: Writer) {
     let Ok(url) = std::env::var("DATABASE_URL") else {
         return;
     };
     let application = format!("mnesis-guard-{}-{writer:?}", std::process::id());
     let options: PgConnectOptions = url.parse().unwrap();
-    let pool = PgPool::connect_with(options.application_name(&application))
-        .await
-        .unwrap();
+    let tagged = options.application_name(&application);
+    let pool = session(tagged.clone(), "pg_catalog,mnesis").await;
     PostgresStore::migrate(&pool).await.unwrap();
     let store = PostgresStore::from_pool(pool.clone()).await.unwrap();
+    let writer_pool = session(tagged, "mnesis,pg_catalog").await;
+    let append_store = PostgresStore::from_pool(writer_pool).await.unwrap();
     let id: String = sqlx::query_scalar("SELECT pg_catalog.gen_random_uuid()::text")
         .fetch_one(&pool)
         .await
@@ -143,7 +156,7 @@ async fn assert_guard(writer: Writer) {
     }
     .expect("command must retain its guard while recording");
 
-    let append = writer.append(&store, &stream);
+    let append = writer.append(&append_store, &stream);
     tokio::pin!(append);
     let waiting = tokio::select! {
         _ = waiter(&pool, blocked, "advisory") => true,
