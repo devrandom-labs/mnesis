@@ -117,7 +117,8 @@ where
             .await
             .expect("typed refusal");
         assert!(
-            matches!(stale, CommandCommit::StaleAuthority { current: Some(owner) } if owner == current)
+            matches!(stale, CommandCommit::StaleAuthority { current: Some(owner) } if owner == current),
+            "stale write must report the current owner"
         );
         let lookup = store
             .lookup_command(&stream, key(1, 1))

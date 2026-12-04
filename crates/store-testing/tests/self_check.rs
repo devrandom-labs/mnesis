@@ -28,3 +28,10 @@ mnesis_store_testing::conformance_lifecycle! {
     open: || async { (InMemoryStore::new(), ()) },
     reopen: |store: InMemoryStore, (): ()| async move { (store, ()) },
 }
+
+mnesis_store_testing::conformance_command_inbox! {
+    factory: || async { (InMemoryStore::new(), ()) },
+}
+
+#[path = "self_check/inbox.rs"]
+mod inbox;

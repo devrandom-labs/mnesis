@@ -333,3 +333,78 @@ impl CommandInbox for PostgresStore {
         Ok(CommandCommit::Committed(receipt))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CommandLookup, History, PgAllPos, PostgresError, Record, StreamKey, Version};
+
+    const HISTORY: History = History::new([3; 16]);
+    // command_lookup.sql returns the stream length, payload length and 96 bytes.
+    const ROW_BYTES: i64 = 1 + 1 + 96;
+
+    fn row() -> Record {
+        Record {
+            matches: true,
+            schema_version: 1,
+            bytes: ROW_BYTES,
+            payload: Some(vec![7]),
+            version: Some(u64::MAX.to_string()),
+            txid: Some("42".to_owned()),
+            global_seq: Some(1),
+            history: Some(*HISTORY.as_bytes()),
+        }
+    }
+
+    fn decode(record: Record, limit: i64) -> Result<CommandLookup<PgAllPos>, PostgresError> {
+        record.lookup(&StreamKey::from_slice(b"s"), limit, HISTORY)
+    }
+
+    #[test]
+    fn receipt_at_byte_limit_preserves_maximum_version_and_first_sequence() {
+        let decoded = decode(row(), ROW_BYTES);
+        assert!(matches!(decoded, Ok(CommandLookup::Recorded(saved))
+            if saved.receipt.version == Version::new(u64::MAX)
+                && saved.receipt.position == Some(PgAllPos::new(HISTORY, 42, 1))
+                && saved.outcome.payload.as_slice() == [7]));
+    }
+
+    #[test]
+    fn oversized_receipt_reports_size_when_query_withholds_payload() {
+        let record = Record {
+            payload: None,
+            ..row()
+        };
+        let decoded = decode(record, ROW_BYTES - 1);
+        assert!(
+            matches!(decoded, Err(PostgresError::RowLimit { actual, limit })
+            if actual == ROW_BYTES && limit == ROW_BYTES - 1)
+        );
+    }
+
+    #[test]
+    fn position_requires_both_a_positive_sequence_and_a_stream_version() {
+        for record in [
+            Record {
+                global_seq: Some(0),
+                ..row()
+            },
+            Record {
+                version: None,
+                ..row()
+            },
+        ] {
+            let decoded = decode(record, ROW_BYTES + 1);
+            assert!(matches!(decoded, Err(PostgresError::CorruptRow { .. })));
+        }
+    }
+
+    #[test]
+    fn receipt_version_above_u64_range_reports_corruption() {
+        let record = Record {
+            version: Some((u128::from(u64::MAX) + 1).to_string()),
+            ..row()
+        };
+        let decoded = decode(record, ROW_BYTES + 1);
+        assert!(matches!(decoded, Err(PostgresError::CorruptRow { .. })));
+    }
+}
