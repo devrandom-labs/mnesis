@@ -15,7 +15,7 @@ search paths that put application schemas before `pg_catalog`.
 
 ```toml
 [dependencies]
-mnesis-postgres = "0.5"
+mnesis-postgres = "0.6"
 ```
 
 Use the verified connection example below with an explicitly migrated database.

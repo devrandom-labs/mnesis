@@ -7,11 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.5.4](https://github.com/devrandom-labs/mnesis/compare/mnesis-postgres-v0.5.3...mnesis-postgres-v0.5.4) - 2026-12-04
+## [0.6.0](https://github.com/devrandom-labs/mnesis/compare/mnesis-postgres-v0.5.3...mnesis-postgres-v0.6.0) - 2026-12-04
 
 ### Added
 
 - *(store)* commit commands under stream ownership and recover original receipts ([#424](https://github.com/devrandom-labs/mnesis/pull/424))
+
+### Breaking changes
+
+PostgreSQL schema 6 is required by 0.6.0. Binaries using 0.5.3 reject
+schema 6, so schedule a maintenance window for the upgrade.
+
+1. Pause incoming work, drain in-flight writes and stop all 0.5.3 processes that
+   use the store. Take and verify a coherent physical backup of schema 5 with
+   its required WAL. Follow the [operator recovery drill](README.md#operator-recovery-drill).
+2. Using 0.6.0, run `PostgresStore::migrate(&migration_pool).await` with the
+   administrative role. Keep existing runtime grants. Only command writers
+   additionally need `SELECT, INSERT` on `mnesis.commands` and
+   `SELECT, INSERT, UPDATE (epoch)` on `mnesis.authorities`.
+3. Deploy 0.6.0 binaries, verify that the store opens with the runtime role,
+   then resume incoming work.
+
+To roll back, stop 0.6.0 processes, restore the verified pre-upgrade physical
+backup under maintenance, then start 0.5.3. Restoring that backup discards
+subsequent writes. If those writes must be retained, repair forward on schema 6.
 
 ## [0.5.3](https://github.com/devrandom-labs/mnesis/compare/mnesis-postgres-v0.5.2...mnesis-postgres-v0.5.3) - 2026-10-20
 
