@@ -11,6 +11,7 @@
 
 use ed25519_dalek::SigningKey;
 use futures::StreamExt;
+use getrandom::{SysRng, rand_core::UnwrapErr};
 use mnesis_example_signed_events::domain::{
     Incept, RegisterError, RegisterEvent, RegisterId, SignedRegister, SubmitSet,
 };
@@ -18,7 +19,6 @@ use mnesis_example_signed_events::projection::{RegisterProjector, ViewError};
 use mnesis_fjall::FjallStore;
 use mnesis_store::store::{RawEventStore, Store};
 use mnesis_store::{CommandRepository, ExecuteError, Projector, StreamKey};
-use rand_core::OsRng;
 use tempfile::TempDir;
 
 fn open() -> (TempDir, Store<FjallStore>) {
@@ -48,7 +48,7 @@ async fn read_all_events(store: &Store<FjallStore>) -> Vec<(RegisterId, Register
 async fn read_side_folds_genuine_events_but_rejects_a_tampered_one() {
     let (_dir, store) = open();
     let repo = store.repository::<SignedRegister>().json().build();
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let id = RegisterId::from_pubkey(&signing_key.verifying_key().to_bytes());
 
     let mut root = SignedRegister::new(id);
@@ -118,7 +118,7 @@ async fn read_side_folds_genuine_events_but_rejects_a_tampered_one() {
 async fn a_non_owner_command_is_rejected_at_decide() {
     let (_dir, store) = open();
     let repo = store.repository::<SignedRegister>().json().build();
-    let owner_key = SigningKey::generate(&mut OsRng);
+    let owner_key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let id = RegisterId::from_pubkey(&owner_key.verifying_key().to_bytes());
 
     let mut root = SignedRegister::new(id);
@@ -133,7 +133,7 @@ async fn a_non_owner_command_is_rejected_at_decide() {
         .unwrap();
 
     // A different key cannot author a Set on this register.
-    let attacker = SigningKey::generate(&mut OsRng);
+    let attacker = SigningKey::generate(&mut UnwrapErr(SysRng));
     let outcome = repo
         .execute(
             &mut root,

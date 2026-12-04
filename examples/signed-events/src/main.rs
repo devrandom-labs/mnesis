@@ -4,7 +4,7 @@
 //! re-verifying [`RegisterProjector`].
 //!
 //! Keys are built from fixed seeds via `SigningKey::from_bytes` (no RNG), so the
-//! binary needs no `rand_core` — key *generation* is a test-only concern.
+//! binary needs no OS randomness — key *generation* is a test-only concern.
 
 // Example binary: it narrates the lifecycle to stdout.
 #![allow(clippy::print_stdout, reason = "example binary narrates to stdout")]

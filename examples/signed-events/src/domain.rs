@@ -466,12 +466,12 @@ mod tests {
         event_digest, inception_preimage,
     };
     use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+    use getrandom::{SysRng, rand_core::UnwrapErr};
     use mnesis::testing::AggregateFixture;
     use mnesis::{AggregateState, Version};
-    use rand_core::OsRng;
 
     fn keypair() -> (SigningKey, RegisterId) {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let id = RegisterId::from_pubkey(&signing_key.verifying_key().to_bytes());
         (signing_key, id)
     }
@@ -548,7 +548,7 @@ mod tests {
     fn set_by_a_non_owner_is_unauthorized() {
         let (owner_key, id) = keypair();
         let inception = incept_event(&owner_key);
-        let attacker = SigningKey::generate(&mut OsRng);
+        let attacker = SigningKey::generate(&mut UnwrapErr(SysRng));
         let _ = AggregateFixture::<SignedRegister>::with_id(id)
             .given([inception])
             .when(SubmitSet {

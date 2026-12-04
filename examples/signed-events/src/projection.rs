@@ -197,14 +197,14 @@ mod tests {
         Incept, RegisterEvent, RegisterId, SignedRegister, SubmitSet, event_digest, set_preimage,
     };
     use ed25519_dalek::{Signer, SigningKey};
+    use getrandom::{SysRng, rand_core::UnwrapErr};
     use mnesis::{AggregateRoot, Handle};
     use mnesis_store::{Projector, StreamKey};
-    use rand_core::OsRng;
 
     /// Build a genuine `(inception, set)` chain for one register via the real
     /// aggregate `Handle` path, returning the key, id, and the two events.
     fn genuine_chain() -> (SigningKey, RegisterId, RegisterEvent, RegisterEvent) {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let id = RegisterId::from_pubkey(&signing_key.verifying_key().to_bytes());
         let mut root: AggregateRoot<SignedRegister> = SignedRegister::new(id);
 
@@ -315,7 +315,7 @@ mod tests {
 
         // An attacker signs a well-chained Set with their own key — the chain
         // link is correct, but the signature does not verify against the owner.
-        let attacker = SigningKey::generate(&mut OsRng);
+        let attacker = SigningKey::generate(&mut UnwrapErr(SysRng));
         let preimage = set_preimage(crate::domain::SignatureVersion::V2, "a", "evil", &head);
         let sig = attacker.sign(&preimage).to_bytes();
         let forged = RegisterEvent::Set {

@@ -136,6 +136,6 @@ seeded Unicode properties and byte-length boundaries, and reopens real Fjall
 legacy rows to check typed rejection without altering their payloads.
 
 The hashing contexts follow [BLAKE3's derive-key API contract](https://docs.rs/blake3/latest/blake3/struct.Hasher.html#method.new_derive_key).
-The read side uses [Ed25519 strict verification](https://docs.rs/ed25519-dalek/2.2.0/ed25519_dalek/struct.VerifyingKey.html#method.verify_strict).
+The read side uses [Ed25519 strict verification](https://docs.rs/ed25519-dalek/3.0.0/ed25519_dalek/struct.VerifyingKey.html#method.verify_strict).
 Fixed-width field hashes remove encoding-boundary ambiguity; they still rely on
 BLAKE3's cryptographic collision resistance.
