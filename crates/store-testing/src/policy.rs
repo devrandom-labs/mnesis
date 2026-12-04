@@ -422,8 +422,7 @@ where
         .await
         .expect("regression before replay");
     assert!(
-        matches!(regression, GuardedCommit::HeadRegressed { actual } if actual == Version::new(1)),
-        "regression must report the observed head"
+        matches!(regression, GuardedCommit::HeadRegressed { actual } if actual == Version::new(1))
     );
     let legacy = store
         .commit_command(&stream, write(first, None, None, command, b"different"))
