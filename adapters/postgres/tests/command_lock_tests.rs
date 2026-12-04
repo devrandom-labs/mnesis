@@ -175,11 +175,11 @@ async fn assert_guard(writer: Writer) {
 
 #[tokio::test]
 async fn raw_append_waits_for_the_eventless_command_to_record() {
-    assert_guard(Writer::Raw).await;
+    Box::pin(assert_guard(Writer::Raw)).await;
 }
 
 #[cfg(feature = "import")]
 #[tokio::test]
 async fn atomic_append_waits_for_the_command_on_its_second_target() {
-    assert_guard(Writer::Atomic).await;
+    Box::pin(assert_guard(Writer::Atomic)).await;
 }
