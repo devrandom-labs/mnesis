@@ -25,6 +25,8 @@ impl Storage {
             self.partitions
                 .set_authority(&mut tx, stream, current.as_ref(), epoch)?;
             tx.commit()?;
+        } else {
+            drop(tx);
         }
         Ok(change)
     }
@@ -35,14 +37,19 @@ impl Storage {
         key: CommandKey,
     ) -> Result<CommandLookup<GlobalSeq>, FjallError> {
         let snapshot = self.db.read_tx();
-        match self.partitions.authority(&snapshot, stream)? {
-            Some(owner) => self
-                .partitions
-                .recorded(&snapshot, stream, owner.scope, key),
-            None => Ok(CommandLookup::Missing),
-        }
+        self.partitions.authority(&snapshot, stream)?.map_or_else(
+            || Ok(CommandLookup::Missing),
+            |owner| {
+                self.partitions
+                    .recorded(&snapshot, stream, owner.scope, key)
+            },
+        )
     }
 
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "commit consumes the writer; the writer must cover ownership, events and receipt"
+    )]
     fn commit(
         &self,
         stream: &StreamKey,

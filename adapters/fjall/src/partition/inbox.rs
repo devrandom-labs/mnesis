@@ -23,7 +23,7 @@ fn corrupt(stream: &StreamKey) -> FjallError {
     }
 }
 
-pub(crate) struct Authority {
+pub struct Authority {
     pub(crate) scope: NonZeroU64,
     pub(crate) epoch: NonZeroU64,
 }

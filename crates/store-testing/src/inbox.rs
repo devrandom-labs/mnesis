@@ -259,9 +259,10 @@ where
     let second = launch();
     let pair = (first.await.expect("task"), second.await.expect("task"));
     let ((CommandCommit::Committed(receipt), CommandCommit::Replayed(original))
-     | (CommandCommit::Replayed(original), CommandCommit::Committed(receipt))) = pair else {
-    panic!("one commit and one exact replay required")
-};
+    | (CommandCommit::Replayed(original), CommandCommit::Committed(receipt))) = pair
+    else {
+        panic!("one commit and one exact replay required")
+    };
     assert_eq!(original.receipt, receipt);
     assert!(original.outcome == outcome(b"ok"));
     let all = drain_all(&*store, None).await;
@@ -329,7 +330,12 @@ where
     let (store, _guard) = factory().await;
     let stream = StreamKey::from_slice(b"policies");
     let pending = event(1);
-    let unclaimed_write = CommandWrite { epoch: NonZeroU64::MIN, expected: None, events: Some(PendingBatch::of(&pending)), recording: Recording::Omit };
+    let unclaimed_write = CommandWrite {
+        epoch: NonZeroU64::MIN,
+        expected: None,
+        events: Some(PendingBatch::of(&pending)),
+        recording: Recording::Omit,
+    };
     let unclaimed = store
         .commit_command(&stream, unclaimed_write)
         .await

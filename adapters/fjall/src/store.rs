@@ -127,7 +127,7 @@ impl Storage {
 /// domain. A version-sequence overflow becomes a `Store(VersionOverflow)`, NOT
 /// a `Conflict` — overflow is not a retry-eligible concurrency conflict (rule
 /// 3), and this matches the atomic-append path's handling.
-pub(crate) fn append_plan_err(id: &StreamKey, e: &plan::PlanError) -> AppendError<FjallError> {
+pub fn append_plan_err(id: &StreamKey, e: &plan::PlanError) -> AppendError<FjallError> {
     match *e {
         plan::PlanError::VersionOverflow => AppendError::Store(FjallError::VersionOverflow),
         plan::PlanError::GlobalSeqOverflow => AppendError::Store(FjallError::GlobalSeqOverflow),

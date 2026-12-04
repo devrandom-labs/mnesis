@@ -27,7 +27,7 @@ use mnesis_store::inbox::{
 };
 use mnesis_store::state::SnapshotStore;
 use mnesis_store::wake::{WakeRegistration, WakeSource};
-use mnesis_store::{Payload, SchemaVersion};
+use mnesis_store::{Payload, PendingEnvelope, SchemaVersion};
 use mnesis_store::{PendingBatch, RawEventStore, StreamKey};
 use std::io::Write;
 use std::num::NonZeroU32;
@@ -119,6 +119,26 @@ fn event(version: u64, payload: Vec<u8>) -> mnesis_store::PendingEnvelope {
         .unwrap()
 }
 
+fn guarded_write(event: &PendingEnvelope) -> CommandWrite<'_> {
+    CommandWrite {
+        epoch: std::num::NonZeroU64::MIN,
+        expected: Some(Version::INITIAL),
+        events: Some(PendingBatch::of(event)),
+        recording: Recording::Record {
+            key: KEY,
+            outcome: CommandOutcome {
+                schema: SchemaVersion::INITIAL,
+                payload: Payload::from_bytes(bytes::Bytes::from_static(b"outcome")).unwrap(),
+            },
+        },
+    }
+}
+
+async fn claim(store: &FjallStore, id: &StreamKey) {
+    let owner = store.transfer_authority(id, None).await.unwrap();
+    assert_eq!(owner, AuthorityChange::Advanced(std::num::NonZeroU64::MIN));
+}
+
 async fn fault_child(path: &Path) {
     let policy = std::env::var("MNESIS_FAULT_POLICY").unwrap();
     let operation = std::env::var("MNESIS_FAULT_OPERATION").unwrap();
@@ -160,8 +180,7 @@ async fn fault_child(path: &Path) {
     .await
     .unwrap();
     if action == "command" {
-        let owner = store.transfer_authority(&id, None).await.unwrap();
-        assert_eq!(owner, AuthorityChange::Advanced(std::num::NonZeroU64::MIN));
+        claim(&store, &id).await;
     }
     let registration = store.register(None).unwrap();
     let wake = registration.arm();
@@ -225,22 +244,7 @@ async fn attempt(store: &FjallStore, id: &StreamKey, action: &str) -> Result<(),
                 other => panic!("unexpected validation failure: {other:?}"),
             }),
         "command" => store
-            .commit_command(
-                id,
-                CommandWrite {
-                    epoch: std::num::NonZeroU64::MIN,
-                    expected: Some(Version::INITIAL),
-                    events: Some(PendingBatch::of(&event(2, state))),
-                    recording: Recording::Record {
-                        key: KEY,
-                        outcome: CommandOutcome {
-                            schema: SchemaVersion::INITIAL,
-                            payload: Payload::from_bytes(bytes::Bytes::from_static(b"outcome"))
-                                .unwrap(),
-                        },
-                    },
-                },
-            )
+            .commit_command(id, guarded_write(&event(2, state)))
             .await
             .map(|_| ())
             .map_err(|error| match error {
@@ -316,6 +320,28 @@ fn fault_payload() -> Vec<u8> {
         .collect()
 }
 
+async fn check_command_record(store: &FjallStore, id: &StreamKey, event_count: usize) {
+    let lookup = store.lookup_command(id, KEY).await.unwrap();
+    assert!(
+        !matches!(lookup, CommandLookup::FingerprintMismatch),
+        "recorded identity changed"
+    );
+    if let CommandLookup::Recorded(record) = lookup {
+        assert_eq!(event_count, 2, "receipt without event");
+        assert_eq!(
+            record.receipt,
+            CommandReceipt {
+                version: Version::new(2),
+                position: GlobalSeq::new(2)
+            }
+        );
+        assert_eq!(record.outcome.schema, SchemaVersion::INITIAL);
+        assert_eq!(record.outcome.payload.as_slice(), b"outcome");
+    } else {
+        assert_eq!(event_count, 1, "event without command receipt");
+    }
+}
+
 async fn check_recovered(path: &Path, action: &str, operation: &str) {
     let store = FjallStore::builder(path.join("db")).open().unwrap();
     let id = StreamKey::from_slice(b"a");
@@ -343,22 +369,7 @@ async fn check_recovered(path: &Path, action: &str, operation: &str) {
         .unwrap();
     check_events(&all, &rows, &other_rows, action, operation);
     if action == "command" {
-        match store.lookup_command(&id, KEY).await.unwrap() {
-            CommandLookup::Missing => assert_eq!(rows.len(), 1, "event without command receipt"),
-            CommandLookup::Recorded(record) => {
-                assert_eq!(rows.len(), 2, "receipt without event");
-                assert_eq!(
-                    record.receipt,
-                    CommandReceipt {
-                        version: Version::new(2),
-                        position: GlobalSeq::new(2)
-                    }
-                );
-                assert_eq!(record.outcome.schema, SchemaVersion::INITIAL);
-                assert_eq!(record.outcome.payload.as_slice(), b"outcome");
-            }
-            CommandLookup::FingerprintMismatch => panic!("recorded identity changed"),
-        }
+        check_command_record(&store, &id, rows.len()).await;
     }
     let snapshot = <FjallStore as SnapshotStore<Vec<u8>, Version>>::hydrate(&store, &id, schema())
         .await

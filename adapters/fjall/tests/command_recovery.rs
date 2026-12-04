@@ -100,9 +100,11 @@ fn recovered_after_process_death_with_full_length_stream_keys() {
         let missing = store.lookup_command(&two, KEY).await.unwrap();
         assert!(matches!(missing, CommandLookup::Missing));
         let found = store.lookup_command(&original, KEY).await.unwrap();
-        let CommandLookup::Recorded(record) = found else {
-            panic!("lost command receipt");
-        };
+        let record = match found {
+            CommandLookup::Recorded(record) => Some(record),
+            CommandLookup::Missing | CommandLookup::FingerprintMismatch => None,
+        }
+        .expect("original command receipt after restart");
         assert_eq!(
             record.receipt,
             CommandReceipt {
@@ -143,8 +145,8 @@ async fn corrupt_record_fails_closed_without_reexecuting_the_command() {
     store.close().await.unwrap();
     corrupt_record(dir.path());
     let reopened = FjallStore::builder(dir.path()).open().unwrap();
-    let result = reopened.lookup_command(&stream, KEY).await;
-    assert!(matches!(result, Err(FjallError::CorruptMeta { .. })));
+    let lookup = reopened.lookup_command(&stream, KEY).await;
+    assert!(matches!(lookup, Err(FjallError::CorruptMeta { .. })));
     let result = reopened
         .commit_command(
             &stream,
