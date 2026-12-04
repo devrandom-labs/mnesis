@@ -176,10 +176,7 @@ where
         assert_eq!(drain_all(&store, None).await, before);
         // A hint from an earlier append can still be in flight on PostgreSQL.
         if !commit_first || !events {
-            assert!(
-                wake.now_or_never().is_none(),
-                "stale write must leave the wake pending"
-            );
+            assert!(wake.now_or_never().is_none());
         }
     }
 }

@@ -146,13 +146,13 @@ async fn replacement_checks_the_retained_fingerprint() {
 }
 
 #[tokio::test]
-#[should_panic(expected = "stale write must leave the wake pending")]
+#[should_panic(expected = "wake.now_or_never().is_none()")]
 async fn a_refused_first_append_leaves_subscribers_idle() {
     policy::replacement_order(&|| async { fixture(Response::WakeOnStaleAppend) }).await;
 }
 
 #[tokio::test]
-#[should_panic(expected = "stale write must leave the wake pending")]
+#[should_panic(expected = "wake.now_or_never().is_none()")]
 async fn a_stale_replay_of_an_eventless_command_leaves_subscribers_idle() {
     policy::replacement_order(&|| async { fixture(Response::WakeOnStaleEventlessReplay) }).await;
 }
