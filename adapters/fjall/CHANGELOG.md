@@ -18,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Stop every process using the store and verify a physical copy of the layout-2
 directory. Open it once with the original `AllIndex` mode and
 `FjallStore::builder(path).all_index(mode).upgrade_layout(true).open()`.
-Resume on 0.7.0 with the ordinary builder. Version 0.6.0 refuses layout 3.
+Keep the same index mode on routine 0.7.0 opens and remove
+`upgrade_layout(true)`. Version 0.6.0 refuses layout 3.
 
 To roll back, stop all users and restore the verified layout-2 copy before
 reopening with 0.6.0. Isolate queued commands, old authority holders and

@@ -10,7 +10,7 @@ buffers are copied once into an aligned owner so payload addresses remain
 
 ```toml
 [dependencies]
-mnesis-fjall = "0.3.1"
+mnesis-fjall = "0.7"
 ```
 
 ```rust

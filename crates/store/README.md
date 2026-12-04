@@ -8,7 +8,7 @@ The persistence edge layer for [Mnesis](https://github.com/devrandom-labs/mnesis
 
 ```toml
 [dependencies]
-mnesis-store = "0.3.1"
+mnesis-store = "0.7"
 ```
 
 Pick a storage adapter to back it: [`mnesis-fjall`](../../adapters/fjall) (embedded LSM), [`mnesis-postgres`](../../adapters/postgres), or [`mnesis-inmemory`](../../adapters/inmemory). See the [root README](../../README.md) for a full lifecycle example.
