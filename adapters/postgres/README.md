@@ -270,6 +270,7 @@ retains the first outcome and receipt for each stream and command ID.
 Ownership changes and command writes take an exclusive transaction advisory
 lock on the stream. Ordinary appends and imports take shared locks before
 reading heads and continue to compete through the event version constraint.
+
 Unrelated streams can proceed concurrently. A lock-hash collision can make
 two streams wait for each other. Their IDs and records are always compared
 exactly. Outcomes count the stream ID, command ID, fingerprint, payload and the
@@ -277,6 +278,47 @@ normal 32-byte scalar allowance against the configured row limit. Physical
 backup preserves command rows and their original history-scoped positions.
 Logical event export contains events alone. Rebuild consumers must obtain a
 consistent command inbox separately if they need to recover prior outcomes.
+
+### Stream policy
+
+`mnesis_store::inbox::PolicyInbox` uses migration 7 and the same exclusive
+stream lock as command writes. Each combined read uses one repeatable-read
+snapshot. A policy row holds a revision and up to 4,096 opaque bytes. The policy
+byte budget includes the binary key, value and 32 bytes for scalar fields.
+The receipt retains its existing byte budget. A fingerprint mismatch withholds
+the outcome and receipt.
+
+Legacy `Record` can still claim a command ID on a policy-bearing stream.
+Legacy `Omit`, raw append and import can still advance the head without a policy
+check. Route policy-sensitive operations through `PolicyInbox` and restrict
+other write access to those streams. Policy issuers must use the adapter's CAS
+so their updates share the stream lock and advance the revision.
+
+Schema 6 → 7 is a breaking physical upgrade for 0.7.0. Stop all old clients,
+verify a physical backup with the required WAL, then run `PostgresStore::migrate`
+using the administrative pool. The new runtime requires schema 7, and 0.6.0
+refuses it. Apply the grants below before resuming with compatible binaries.
+
+Combined readers need `SELECT` on `mnesis.keys`, `mnesis.authorities`,
+`mnesis.events` and `mnesis.inbox_policies`, alongside runtime-open grants.
+Keyed reads also need `SELECT` on `mnesis.commands`. Guarded writers add policy
+`SELECT` to the command writer grants. Issuers need `SELECT, INSERT,
+UPDATE (revision, value)` on `mnesis.inbox_policies`, plus key `SELECT, INSERT`
+and `USAGE` on `mnesis.keys_number_seq` for initialization. Legacy grants still
+apply. Keep policy deletes and DDL out of runtime grants.
+
+Migration 7 checks the schema-6 shape before creating the policy table, then
+validates the final schema before committing the table and the migration record
+together. A definite failure rolls back step 7. Earlier steps are committed
+individually. After `CommitUnknown` or a canceled or timed-out migration, check
+the installed migration records and schema from a fresh connection before
+retrying or resuming. After a lost policy CAS reply, read the current revision
+and value to reconcile.
+
+A coherent physical backup carries policy, authority and receipts. For
+rollback, stop clients, restore the verified schema-6 copy, and reopen with
+0.6.0. Isolate queued commands, old authority holders and policy issuers from
+the abandoned history before resuming. To retain later writes, repair forward.
 
 ## Aggregate snapshots
 

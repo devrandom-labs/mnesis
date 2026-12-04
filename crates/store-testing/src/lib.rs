@@ -10,7 +10,7 @@
 //! exclusive read bounds, optimistic-conflict rejection, subscription
 //! catch-up→live ordering, concurrent-writer linearizability. This crate
 //! pins that contract as **runnable checks**, organized into four
-//! cross-cutting categories (CLAUDE.md rule 7) plus two opt-in capability
+//! cross-cutting categories (CLAUDE.md rule 7) plus opt-in capability
 //! modules:
 //!
 //! - [`sequence`] — multi-step protocol: append/read round-trips, optimistic
@@ -29,6 +29,8 @@
 //! - [`snapshot`] (feature `snapshot`) — `SnapshotStore`: state and position
 //!   commit/hydrate atomically together, and a schema bump reads back
 //!   `Stale`, never decode garbage.
+//! - [`policy`] — `PolicyInbox`: consistent point observations, policy
+//!   replacement, write fences and recovery using the existing command ledger.
 //!
 //! The rest of this page is the **writing-a-store-adapter guide**. Sections
 //! 1–4 restate the seam's contract in one place (the trait docs in
@@ -381,6 +383,7 @@ pub mod boundary;
 pub mod inbox;
 pub mod lifecycle;
 pub mod linearizability;
+pub mod policy;
 pub mod row;
 pub mod sequence;
 
@@ -690,6 +693,25 @@ macro_rules! conformance_command_inbox {
             $crate::__conformance_case!(multi_thread: inbox, concurrent_duplicates, $factory, $skip);
             $crate::__conformance_case!(multi_thread: inbox, transfer_race, $factory, $skip);
             $crate::__conformance_case!(inbox, eventless_and_unrecorded, $factory, $skip);
+        }
+    };
+}
+
+/// Run the opt-in policy inbox contract against a fresh store per case.
+#[macro_export]
+macro_rules! conformance_policy_inbox {
+    (factory: $factory:expr $(,)?) => {
+        $crate::conformance_policy_inbox! { factory: $factory, skip_unless: || true }
+    };
+    (factory: $factory:expr, skip_unless: $skip:expr $(,)?) => {
+        mod conformance_policy_inbox {
+            #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
+            use super::*;
+            $crate::__conformance_case!(policy, replacement_order, $factory, $skip);
+            $crate::__conformance_case!(policy, omitted_and_retained, $factory, $skip);
+            $crate::__conformance_case!(policy, fences, $factory, $skip);
+            $crate::__conformance_case!(policy, observations, $factory, $skip);
+            $crate::__conformance_case!(multi_thread: policy, compare_race, $factory, $skip);
         }
     };
 }

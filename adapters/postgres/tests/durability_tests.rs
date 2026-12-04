@@ -112,7 +112,7 @@ impl Fixture {
             .await
             .unwrap();
         PostgresStore::migrate(&admin).await.unwrap();
-        sqlx::raw_sql("TRUNCATE mnesis.events, mnesis.snapshots, mnesis.checkpoints, mnesis.commands, mnesis.authorities, mnesis.keys RESTART IDENTITY")
+        sqlx::raw_sql("TRUNCATE mnesis.events, mnesis.snapshots, mnesis.checkpoints, mnesis.commands, mnesis.authorities, mnesis.inbox_policies, mnesis.keys RESTART IDENTITY")
             .execute(&admin).await.unwrap();
         let runtime_options = options.application_name(&name);
         let pool = PgPoolOptions::new()
@@ -429,7 +429,7 @@ async fn unsafe_server_settings_reject_runtime_and_migration_without_repair() {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7]);
         pool.close().await;
     }
 }

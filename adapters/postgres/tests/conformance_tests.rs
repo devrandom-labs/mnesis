@@ -31,7 +31,7 @@ async fn open_fresh() -> (PostgresStore, ()) {
     let store = PostgresStore::from_pool(pool.clone())
         .await
         .expect("from_pool");
-    sqlx::query("TRUNCATE mnesis.commands, mnesis.authorities, mnesis.events RESTART IDENTITY")
+    sqlx::query("TRUNCATE mnesis.inbox_policies, mnesis.commands, mnesis.authorities, mnesis.events RESTART IDENTITY")
         .execute(&pool)
         .await
         .expect("truncate events");
@@ -78,4 +78,9 @@ fn pg_all_pos_ord_txid_first() {
     assert!(PgAllPos::new(history, 1, 9) < PgAllPos::new(history, 2, 0));
     assert!(PgAllPos::new(history, 3, 1) < PgAllPos::new(history, 3, 2));
     assert_eq!(PgAllPos::new(history, 5, 5), PgAllPos::new(history, 5, 5));
+}
+
+mnesis_store_testing::conformance_policy_inbox! {
+    factory: open_fresh,
+    skip_unless: have_db,
 }

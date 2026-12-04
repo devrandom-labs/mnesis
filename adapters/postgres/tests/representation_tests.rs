@@ -12,6 +12,7 @@ use futures::{StreamExt, TryStreamExt};
 use mnesis::Version;
 use mnesis_postgres::{PgAllPos, PostgresStore};
 use mnesis_store::envelope::{PendingBatch, PendingEnvelope, pending_envelope};
+use mnesis_store::inbox::{CommandKey, CommandLookup, PolicyInbox};
 use mnesis_store::{RawEventStore, StreamKey};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -25,7 +26,7 @@ async fn fixture() -> Option<(PostgresStore, PgPool)> {
         .unwrap();
     PostgresStore::migrate(&pool).await.unwrap();
     let store = PostgresStore::from_pool(pool.clone()).await.unwrap();
-    sqlx::query("TRUNCATE mnesis.events, mnesis.snapshots, mnesis.checkpoints, mnesis.commands, mnesis.authorities, mnesis.keys RESTART IDENTITY")
+    sqlx::query("TRUNCATE mnesis.events, mnesis.snapshots, mnesis.checkpoints, mnesis.commands, mnesis.authorities, mnesis.inbox_policies, mnesis.keys RESTART IDENTITY")
         .execute(&pool)
         .await
         .unwrap();
@@ -38,6 +39,86 @@ fn event(version: u64, kind: &'static str) -> PendingEnvelope {
         .payload(b"value".as_slice())
         .build()
         .unwrap()
+}
+
+#[tokio::test]
+async fn policy_receipt_and_head_use_indexed_point_queries_on_populated_history() {
+    let Some((store, pool)) = fixture().await else {
+        return;
+    };
+    let id = StreamKey::from_slice(b"policy-index");
+    let number: i64 =
+        sqlx::query_scalar("INSERT INTO mnesis.keys (value) VALUES ($1) RETURNING number")
+            .bind(id.as_bytes())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO mnesis.authorities (stream,epoch) VALUES ($1,1)")
+        .bind(number)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO mnesis.events (stream_id,version,event_type,schema_version,payload) \
+         SELECT $1,n,'event',1,'payload'::bytea FROM generate_series(1,4096) n",
+    )
+    .bind(number)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mnesis.commands (stream,id,fingerprint,schema_version,payload,version) \
+         SELECT $1,decode(lpad(to_hex(n),64,'0'),'hex'),decode(repeat('01',32),'hex'),1,'answer'::bytea,n \
+         FROM generate_series(1,4096) n",
+    ).bind(number).execute(&pool).await.unwrap();
+    sqlx::raw_sql("ANALYZE mnesis.events; ANALYZE mnesis.commands; ANALYZE mnesis.keys")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut command_id = [0; 32];
+    command_id[31] = 1;
+    let key = CommandKey {
+        id: command_id,
+        fingerprint: [1; 32],
+    };
+    let head: Vec<String> = sqlx::query_scalar(concat!(
+        "EXPLAIN (ANALYZE,COSTS OFF) ",
+        include_str!("../src/store/head.sql")
+    ))
+    .bind(id.as_bytes())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let receipt: Vec<String> = sqlx::query_scalar(concat!(
+        "EXPLAIN (ANALYZE,COSTS OFF) ",
+        include_str!("../src/store/command_lookup.sql")
+    ))
+    .bind(id.as_bytes())
+    .bind(key.id.as_slice())
+    .bind(key.fingerprint.as_slice())
+    .bind(128_i64)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        head.iter().any(
+            |line| line.contains("Index Only Scan Backward using events_stream_id_version_key")
+        ),
+        "{head:?}"
+    );
+    assert!(
+        receipt
+            .iter()
+            .any(|line| line.contains("Index Scan using commands_pkey")),
+        "{receipt:?}"
+    );
+    let observed = store.read_policy(&id, Some(key)).await.unwrap();
+    assert_eq!(observed.head, Version::new(4096));
+    assert!(
+        matches!(observed.command, Some(CommandLookup::Recorded(record))
+        if record.receipt.version == Some(Version::INITIAL) && record.outcome.payload.as_slice() == b"answer")
+    );
 }
 
 #[tokio::test]

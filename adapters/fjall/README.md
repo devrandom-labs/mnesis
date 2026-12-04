@@ -35,12 +35,20 @@ Invalid IDs return `FjallError::InvalidKey` before engine access. State payloads
 plus their header (12 bytes for snapshots, 20 for checkpoints) must fit the engine's u32 value-length limit; event
 frame size is checked by the shared wire encoder.
 
-Database creation synchronously persists layout version 2 and the selected
+Database creation synchronously persists layout version 3 and the selected
 `AllIndex` mode. Reopening requires that same mode, even for an empty store.
 Malformed manifests, unknown layouts and nonempty databases without a manifest
 return errors. Layout version 1 is also rejected: its unconditional projection records cannot silently become revision-checked checkpoints. Empty unmarked databases can initialize normally.
 
-To migrate a nonempty legacy database, export it with the original adapter and
+Layout 2 → 3 is a breaking physical upgrade for 0.7.0. Stop every user of the
+directory and verify a physical copy before opening with
+`FjallStore::builder(path).all_index(mode).upgrade_layout(true).open()`.
+The upgrade requires the original index mode and synchronously replaces only
+the manifest. Events, authority, receipts and native positions stay in place.
+Default opens refuse layout 2. Version 0.6.0 refuses layout 3.
+Remove `upgrade_layout(true)` from routine startup after the upgrade.
+
+To migrate an older nonempty database, export it with the original adapter and
 import into a new database, then rebuild derived state from the imported log. Do not add a manifest to legacy data by hand. A
 legacy disabled index has no original global order to recover: any new ordering
 is a new history and requires discarding old global checkpoints.
@@ -64,6 +72,25 @@ the Nix shell's C compiler and exercises real journal write/sync errors in
 isolated children. It checks error reporting, wakes, complete recovery records
 and counters. These tests cover process termination and injected EIO; they do
 not simulate loss of the OS page cache or measure hardware power-loss survival.
+
+### Stream policy and rollback
+
+`mnesis_store::inbox::PolicyInbox` stores one opaque value per stream. Policy
+replacement and guarded writes share the command inbox's writer and durability
+setting. A read uses one engine snapshot and takes three point lookups unkeyed,
+up to four with a missing or mismatching receipt, or five for a matching receipt.
+Only a committed event batch wakes subscriptions.
+
+Legacy `Record` can still claim a command ID on a policy-bearing stream.
+Legacy `Omit`, raw append and import can still advance the head without a policy
+check. Route policy-sensitive operations through `PolicyInbox` and restrict
+other write access to those streams.
+
+A coherent physical backup carries policies, epochs, receipts and positions.
+An event export carries events. To roll back the layout upgrade, stop all users
+and restore the verified layout-2 copy with 0.6.0. Isolate queued commands,
+old authority holders and policy issuers from the abandoned history before
+resuming. To retain later writes, repair forward.
 
 ## License
 

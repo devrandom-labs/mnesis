@@ -507,15 +507,11 @@ async fn read_head(
     conn: &mut sqlx::PgConnection,
     id: &StreamKey,
 ) -> Result<Option<(i64, Option<String>)>, PostgresError> {
-    sqlx::query_as(
-        "SELECT number, (SELECT pg_catalog.max(version)::pg_catalog.text FROM mnesis.events \
-         WHERE stream_id OPERATOR(pg_catalog.=) number) \
-         FROM mnesis.keys WHERE value OPERATOR(pg_catalog.=) $1",
-    )
-    .bind(id.as_bytes())
-    .fetch_optional(conn)
-    .await
-    .map_err(PostgresError::Sqlx)
+    sqlx::query_as(include_str!("store/head.sql"))
+        .bind(id.as_bytes())
+        .fetch_optional(conn)
+        .await
+        .map_err(PostgresError::Sqlx)
 }
 
 /// Resolve a missing binary key with native exact equality under hash collisions.
@@ -554,6 +550,13 @@ fn is_stream_conflict(e: &sqlx::Error) -> bool {
 // `notify_committed` — fires pg_notify after a durable commit (Task 7 Step 1)
 // ---------------------------------------------------------------------------
 
+struct Append<'a> {
+    stream: &'a StreamKey,
+    number: Option<i64>,
+    observed: Option<Version>,
+    expected: Option<Version>,
+}
+
 impl PostgresStore {
     /// Validate and insert a whole batch in the caller's transaction. The
     /// returned position comes from the last event insert.
@@ -565,20 +568,47 @@ impl PostgresStore {
         envelopes: PendingBatch<'_>,
     ) -> Result<PgAllPos, AppendError<PostgresError>> {
         let head = read_head(tx, id).await.map_err(AppendError::Store)?;
-        let current = head_version(head.as_ref(), id)
-            .map_err(AppendError::Store)?
-            .map_or(0, Version::as_u64);
+        let current = head_version(head.as_ref(), id).map_err(AppendError::Store)?;
+        self.append_at(
+            tx,
+            Append {
+                stream: id,
+                number: head.map(|row| row.0),
+                observed: current,
+                expected: expected_version,
+            },
+            envelopes,
+            |error| append_error(id, expected_version, error),
+        )
+        .await
+    }
+
+    async fn append_at(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        append: Append<'_>,
+        envelopes: PendingBatch<'_>,
+        insert_error: impl FnOnce(PostgresError) -> AppendError<PostgresError>,
+    ) -> Result<PgAllPos, AppendError<PostgresError>> {
+        let current = append.observed.map_or(0, Version::as_u64);
         // Validate the complete run before the first write.
-        mnesis_store::store::validate_append_versions(current, expected_version, envelopes, id)
-            .map_err(|e| postgres_validation_err(id, &e))?;
-        let number = match head {
-            Some((number, _)) => number,
-            None => create_key(tx, id).await.map_err(AppendError::Store)?,
+        mnesis_store::store::validate_append_versions(
+            current,
+            append.expected,
+            envelopes,
+            append.stream,
+        )
+        .map_err(|e| postgres_validation_err(append.stream, &e))?;
+        let number = match append.number {
+            Some(number) => number,
+            None => create_key(tx, append.stream)
+                .await
+                .map_err(AppendError::Store)?,
         };
 
-        let assigned = insert_run(tx, id, number, envelopes)
+        let assigned = insert_run(tx, append.stream, number, envelopes)
             .await
-            .map_err(|error| append_error(id, expected_version, error))?;
+            .map_err(insert_error)?;
 
         Ok(PgAllPos::new(self.history(), assigned.0, assigned.1))
     }

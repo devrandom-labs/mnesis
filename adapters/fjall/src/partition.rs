@@ -9,7 +9,7 @@ use fjall::{
     CompressionType, KeyspaceCreateOptions, Readable, SingleWriterTxKeyspace, SingleWriterWriteTx,
     Slice,
 };
-use mnesis::ErrorId;
+use mnesis::{ErrorId, Version};
 use mnesis_store::StreamKey;
 
 use crate::error::FjallError;
@@ -17,6 +17,7 @@ use crate::plan::StagedRow;
 use crate::wire_key::{decode_stream_version, encode_stream_version};
 
 mod inbox;
+pub use inbox::PolicyRow;
 
 mod sealed {
     pub trait Sealed {}
@@ -201,18 +202,37 @@ impl Partitions {
 
     /// Point-read the current version counter for `id` within `tx`. Returns `0`
     /// for a stream that does not yet exist; a wrong-sized value is corruption.
-    pub fn read_version(
+    pub fn read_version(&self, tx: &impl Readable, id: &StreamKey) -> Result<u64, FjallError> {
+        Ok(self.version_counter(tx, id)?.unwrap_or(0))
+    }
+
+    pub(crate) fn guarded_head(
         &self,
-        tx: &SingleWriterWriteTx<'_>,
+        tx: &impl Readable,
         id: &StreamKey,
-    ) -> Result<u64, FjallError> {
+    ) -> Result<Option<Version>, FjallError> {
+        self.version_counter(tx, id)?
+            .map(|counter| {
+                Version::new(counter).ok_or_else(|| FjallError::CorruptMeta {
+                    stream_id: ErrorId::from_display(id),
+                })
+            })
+            .transpose()
+    }
+
+    fn version_counter(
+        &self,
+        tx: &impl Readable,
+        id: &StreamKey,
+    ) -> Result<Option<u64>, FjallError> {
         tx.get(&self.streams, id.as_ref())
             .map_err(FjallError::Io)?
-            .map_or(Ok(0), |version_bytes| {
+            .map(|version_bytes| {
                 decode_stream_version(&version_bytes).map_err(|_| FjallError::CorruptMeta {
                     stream_id: ErrorId::from_display(id),
                 })
             })
+            .transpose()
     }
 
     /// Point-read the store-global sequence counter within `tx`. Absent = `0`.

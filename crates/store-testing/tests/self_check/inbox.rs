@@ -18,6 +18,7 @@ enum Fault {
     ForgetRecord,
     ReplayAsCommit,
     LoseCurrentEpoch,
+    Policy(policy::Response),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,3 +185,6 @@ async fn eventless_decisions_reject_a_lost_record() {
     })
     .await;
 }
+
+#[path = "policy.rs"]
+mod policy;

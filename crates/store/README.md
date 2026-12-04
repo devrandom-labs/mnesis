@@ -32,6 +32,18 @@ command ID and fingerprint. An eventless rejection can be recorded too.
 Ownership transfers retain recorded outcomes. Event exports omit inbox state.
 Use a consistent backend backup when recovering ownership and receipts.
 
+InMemory, Fjall and PostgreSQL also implement `mnesis_store::inbox::PolicyInbox`
+through `Store::raw()`. Install or replace an opaque stream policy with
+`compare_policy`. Use the revision returned by `read_policy` to prepare a
+`commit_guarded` call. The guard checks the policy, epoch and event head
+before allowing a replay or new write. A policy change returns the current
+tuple and keyed receipt from the refusing transaction. Both recorded and
+omitted commands check their command key. A successful omission leaves the
+key available to a future command.
+
+The application interprets the policy and controls access to the stream.
+Legacy inbox operations and raw appends remain available independently.
+
 ## Features
 
 | Feature | Adds |

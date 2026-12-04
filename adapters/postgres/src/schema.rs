@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
 use mnesis::ErrorId;
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{Migrate, Migrator};
 use sqlx::{Connection, PgConnection, PgPool, Postgres, QueryBuilder};
 
 use crate::error::PostgresError;
@@ -11,23 +11,41 @@ static MIGRATIONS: LazyLock<Migrator> = LazyLock::new(|| {
     let mut migrator = sqlx::migrate!("./migrations");
     migrator.dangerous_set_table_name("mnesis._sqlx_migrations");
     migrator.create_schema("mnesis");
+    // The caller holds SQLx's native lock across both migration phases.
+    migrator.set_locking(false);
     migrator
 });
 const SHAPE: &str = include_str!("schema.sql");
+const POLICY_PREDECESSOR: i64 = 6;
 
 /// Run explicit, checked-in migrations with a scoped administrative connection.
 pub async fn migrate(pool: &PgPool) -> Result<(), PostgresError> {
     let mut connection = pool.acquire().await.map_err(PostgresError::Sqlx)?;
-    // SQLx can return early before unlocking on errors. Never return a session
-    // lock to the caller's shared pool, even on cancellation.
+    // Closing the session releases the migration lock, including on cancellation.
     connection.close_on_drop();
     durability::validate(&mut connection).await?;
-    // SQLx serializes schema creation, validation and each migration transaction.
+    connection.lock().await.map_err(PostgresError::Migration)?;
+    // Preserve the established per-step commits through schema 6.
     MIGRATIONS
-        .run_direct(None, &mut *connection, false)
+        .run_direct(Some(POLICY_PREDECESSOR), &mut *connection, false)
         .await
         .map_err(PostgresError::Migration)?;
-    validate(&mut connection).await.map(|_| ())
+
+    let mut upgrade = connection
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE")
+        .await
+        .map_err(PostgresError::Sqlx)?;
+    catalog_path(&mut upgrade).await?;
+    validate_predecessor(&mut upgrade).await?;
+    history::load(&mut upgrade).await?;
+    // SQLx applies migration 7 and records its checksum within this transaction.
+    MIGRATIONS
+        .run_direct(None, &mut *upgrade, false)
+        .await
+        .map_err(PostgresError::Migration)?;
+    durability::flush_constraints(&mut upgrade).await?;
+    validate_current(&mut upgrade).await?;
+    durability::commit_flushed(upgrade).await
 }
 
 pub async fn validate_pool(pool: &PgPool) -> Result<History, PostgresError> {
@@ -42,18 +60,21 @@ async fn validate(connection: &mut PgConnection) -> Result<History, PostgresErro
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await
         .map_err(PostgresError::Sqlx)?;
-    // Catalog validation compares native relation and constraint identities.
-    // Scope operator and type resolution to PostgreSQL for this read-only view.
-    sqlx::query("SET LOCAL search_path TO pg_catalog")
-        .execute(&mut *view)
-        .await
-        .map_err(PostgresError::Sqlx)?;
     let history = validate_current(&mut view).await?;
     view.rollback().await.map_err(PostgresError::Sqlx)?;
     Ok(history)
 }
 
-async fn validate_current(connection: &mut PgConnection) -> Result<History, PostgresError> {
+async fn catalog_path(connection: &mut PgConnection) -> Result<(), PostgresError> {
+    // Catalog validation compares native identities using PostgreSQL operators and types.
+    sqlx::query("SET LOCAL search_path TO pg_catalog")
+        .execute(connection)
+        .await
+        .map_err(PostgresError::Sqlx)?;
+    Ok(())
+}
+
+async fn validate_migrations(connection: &mut PgConnection) -> Result<(), PostgresError> {
     let ready: bool =
         sqlx::query_scalar("SELECT pg_catalog.to_regclass('mnesis._sqlx_migrations') IS NOT NULL")
             .fetch_one(&mut *connection)
@@ -99,6 +120,10 @@ async fn validate_current(connection: &mut PgConnection) -> Result<History, Post
             "migration version, checksum or completion differs; use a compatible binary or repair the upgrade",
         ));
     }
+    Ok(())
+}
+
+async fn validate_predecessor(connection: &mut PgConnection) -> Result<(), PostgresError> {
     validate_shape(connection, "mnesis.events").await?;
     let snapshots: bool = sqlx::query_scalar(include_str!("snapshot.sql"))
         .fetch_one(&mut *connection)
@@ -127,6 +152,22 @@ async fn validate_current(connection: &mut PgConnection) -> Result<History, Post
             "command outcome or authority storage differs from the required schema",
         ));
     }
+    Ok(())
+}
+
+async fn validate_current(connection: &mut PgConnection) -> Result<History, PostgresError> {
+    catalog_path(connection).await?;
+    validate_migrations(connection).await?;
+    validate_predecessor(connection).await?;
+    let policies: bool = sqlx::query_scalar(include_str!("policy.sql"))
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(PostgresError::Sqlx)?;
+    if !policies {
+        return Err(incompatible(
+            "inbox policy storage differs from the required schema",
+        ));
+    }
     history::load(connection).await
 }
 
@@ -147,5 +188,35 @@ async fn validate_shape(connection: &mut PgConnection, table: &str) -> Result<()
 fn incompatible(reason: &str) -> PostgresError {
     PostgresError::Schema {
         reason: ErrorId::from_display(&reason),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::catalog_path;
+    use sqlx::{Connection, PgConnection};
+
+    #[tokio::test]
+    async fn catalog_validation_uses_a_transaction_local_search_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return Ok(());
+        };
+        let mut connection = PgConnection::connect(&url).await?;
+        sqlx::query("SET search_path TO public")
+            .execute(&mut connection)
+            .await?;
+        let mut transaction = connection.begin().await?;
+        catalog_path(&mut transaction).await?;
+        let during: String = sqlx::query_scalar("SHOW search_path")
+            .fetch_one(&mut *transaction)
+            .await?;
+        assert_eq!(during, "pg_catalog");
+        transaction.commit().await?;
+        let after: String = sqlx::query_scalar("SHOW search_path")
+            .fetch_one(&mut connection)
+            .await?;
+        assert_eq!(after, "public");
+        Ok(())
     }
 }

@@ -52,3 +52,7 @@ mnesis_store_testing::conformance_lifecycle! {
 mnesis_store_testing::conformance_command_inbox! {
     factory: open_fresh,
 }
+
+mnesis_store_testing::conformance_policy_inbox! {
+    factory: open_fresh,
+}

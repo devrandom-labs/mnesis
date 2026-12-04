@@ -17,6 +17,12 @@ use core::num::NonZeroU64;
 
 use crate::{AppendError, Payload, PendingBatch, RawEventStore, SchemaVersion, StreamKey, Version};
 
+mod policy;
+pub use policy::{
+    GuardedCommit, GuardedWrite, MAX_POLICY_BYTES, Policy, PolicyChange, PolicyInbox, PolicyRead,
+    PolicyRevision, PolicyTooLarge, PolicyValue,
+};
+
 /// Caller-supplied stable identity and fingerprint. Storage keys use the ID
 /// alone, within the stream. A different fingerprint is a distinct refusal.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -168,8 +174,37 @@ pub trait CommandInbox: RawEventStore {
 
 #[cfg(test)]
 mod tests {
-    use super::AuthorityChange;
+    use super::{AuthorityChange, MAX_POLICY_BYTES, PolicyChange, PolicyRevision, PolicyValue};
     use core::num::NonZeroU64;
+
+    #[test]
+    fn policy_value_and_revision_boundaries() {
+        let value = PolicyValue::from_slice(&[7; MAX_POLICY_BYTES]).ok();
+        assert_eq!(
+            value.as_ref().map(PolicyValue::as_slice),
+            Some(&[7; MAX_POLICY_BYTES][..])
+        );
+        assert_eq!(
+            PolicyValue::from_slice(&[0; MAX_POLICY_BYTES + 1])
+                .err()
+                .map(|error| error.actual),
+            Some(MAX_POLICY_BYTES + 1)
+        );
+        for raw in [NonZeroU64::MIN, NonZeroU64::MAX] {
+            assert_eq!(PolicyRevision::new(raw).get(), raw.get());
+        }
+        let first = PolicyRevision::new(NonZeroU64::MIN);
+        assert_eq!(
+            PolicyChange::compare(None, None),
+            PolicyChange::Applied(first)
+        );
+        let max = Some(PolicyRevision::new(NonZeroU64::MAX));
+        assert_eq!(PolicyChange::compare(max, max), PolicyChange::Exhausted);
+        assert_eq!(
+            PolicyChange::compare(max, None),
+            PolicyChange::Mismatch { current: max }
+        );
+    }
 
     #[test]
     fn final_epoch_cannot_wrap_or_be_reclaimed() {
