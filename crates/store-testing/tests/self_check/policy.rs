@@ -17,6 +17,8 @@ pub(super) enum Response {
     ForgetStaleLookup,
     ForgetStaleMismatch,
     WakeOnEventlessReplay,
+    WakeOnStaleAppend,
+    WakeOnStaleEventlessReplay,
     RetainOmittedId,
     HideConflict,
     HidePolicy,
@@ -90,8 +92,21 @@ impl PolicyInbox for Adapter {
                 .unwrap(),
             });
         }
+        let proposes_events = write.events.is_some();
         let mut result = self.store.commit_guarded(stream, revision, write).await;
         match (self.fault, &mut result) {
+            (Fault::Policy(Response::WakeOnStaleAppend), Ok(GuardedCommit::StalePolicy(view)))
+                if proposes_events && matches!(view.command, Some(CommandLookup::Missing)) =>
+            {
+                self.wake(stream.as_bytes());
+            }
+            (
+                Fault::Policy(Response::WakeOnStaleEventlessReplay),
+                Ok(GuardedCommit::StalePolicy(view)),
+            ) if !proposes_events && matches!(view.command, Some(CommandLookup::Recorded(_))) => {
+                self.wake(stream.as_bytes());
+            }
+
             (Fault::Policy(Response::ForgetStaleLookup), Ok(GuardedCommit::StalePolicy(view))) => {
                 view.command = None;
             }
@@ -130,6 +145,18 @@ async fn replacement_requires_the_lookup_from_the_transaction() {
 #[should_panic(expected = "stale lookup must distinguish a different fingerprint")]
 async fn replacement_checks_the_retained_fingerprint() {
     policy::replacement_order(&|| async { fixture(Response::ForgetStaleMismatch) }).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "stale write must leave the wake pending")]
+async fn a_refused_first_append_leaves_subscribers_idle() {
+    policy::replacement_order(&|| async { fixture(Response::WakeOnStaleAppend) }).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "stale write must leave the wake pending")]
+async fn a_stale_replay_of_an_eventless_command_leaves_subscribers_idle() {
+    policy::replacement_order(&|| async { fixture(Response::WakeOnStaleEventlessReplay) }).await;
 }
 
 #[tokio::test]
