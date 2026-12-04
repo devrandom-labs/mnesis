@@ -13,6 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(store)* [**breaking**] add guarded inbox policy ([#427](https://github.com/devrandom-labs/mnesis/pull/427))
 
+### Upgrading from 0.6.0
+
+Drain writes, stop old clients and verify a physical backup of schema 6 with
+the required WAL. Run `PostgresStore::migrate` as the administrator. After
+an uncertain result, check the installed migrations and schema from a fresh
+connection. Apply the grants for policy readers, guarded writers and issuers,
+then open the store with the 0.7.0 runtime role and resume clients.
+Version 0.6.0 refuses schema 7. [Migration and grants](README.md#stream-policy)
+
+To roll back, stop clients and restore the verified schema-6 backup before
+reopening with 0.6.0. Isolate queued commands, old authority holders and
+policy issuers from the abandoned history. Repair forward to retain writes
+made after the upgrade.
+
 ## [0.6.0](https://github.com/devrandom-labs/mnesis/compare/mnesis-postgres-v0.5.3...mnesis-postgres-v0.6.0) - 2026-12-04
 
 ### Added
