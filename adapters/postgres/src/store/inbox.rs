@@ -30,7 +30,7 @@ impl Access {
         sqlx::query(
             "SELECT CASE WHEN $2 THEN pg_catalog.pg_advisory_xact_lock_shared(k) \
              ELSE pg_catalog.pg_advisory_xact_lock(k) END \
-             FROM (SELECT pg_catalog.hash_record_extended(ROW($1::bytea), 358) AS k) AS stream",
+             FROM (SELECT pg_catalog.hash_record_extended(ROW($1::pg_catalog.bytea), 358) AS k) AS stream",
         )
         .bind(stream.as_bytes())
         .bind(matches!(self, Self::Append))
@@ -75,7 +75,7 @@ async fn authority(
     stream: &StreamKey,
 ) -> Result<Option<Owner>, PostgresError> {
     let current: Option<(i64,String)> = sqlx::query_as(
-        "SELECT a.stream, a.epoch::text FROM mnesis.authorities a JOIN mnesis.keys k ON k.number OPERATOR(pg_catalog.=) a.stream \
+        "SELECT a.stream, a.epoch::pg_catalog.text FROM mnesis.authorities a JOIN mnesis.keys k ON k.number OPERATOR(pg_catalog.=) a.stream \
          WHERE k.value OPERATOR(pg_catalog.=) $1",
     )
     .bind(stream.as_bytes())
@@ -192,7 +192,7 @@ async fn record(
         .map_err(|e| PostgresError::SizeOverflow { source: Some(e) })?;
     let written: bool = sqlx::query_scalar(
         "INSERT INTO mnesis.commands (stream,id,fingerprint,schema_version,payload,version,txid,global_seq,history) \
-         VALUES ($1,$2,$3,$4,$5,$6::text::numeric,$7::text::xid8,$8,$9) \
+         VALUES ($1,$2,$3,$4,$5,$6::pg_catalog.text::pg_catalog.numeric,$7::pg_catalog.text::pg_catalog.xid8,$8,$9) \
          RETURNING stream OPERATOR(pg_catalog.=) $1 AND id OPERATOR(pg_catalog.=) $2 \
          AND fingerprint OPERATOR(pg_catalog.=) $3",
     )
@@ -226,9 +226,9 @@ impl CommandInbox for PostgresStore {
                 None => create_key(&mut tx, stream).await?,
             };
             let written: bool = sqlx::query_scalar(
-                "INSERT INTO mnesis.authorities (stream,epoch) VALUES ($1,$2::text::numeric) \
+                "INSERT INTO mnesis.authorities (stream,epoch) VALUES ($1,$2::pg_catalog.text::pg_catalog.numeric) \
                           ON CONFLICT (stream) DO UPDATE SET epoch=EXCLUDED.epoch \
-                          RETURNING stream OPERATOR(pg_catalog.=) $1 AND epoch OPERATOR(pg_catalog.=) $2::text::numeric",
+                          RETURNING stream OPERATOR(pg_catalog.=) $1 AND epoch OPERATOR(pg_catalog.=) $2::pg_catalog.text::pg_catalog.numeric",
             )
             .bind(number)
             .bind(epoch.to_string())

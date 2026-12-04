@@ -337,8 +337,8 @@ async fn insert_one(
     let returned: Result<(i64, String), sqlx::Error> = sqlx::query_as(
         "INSERT INTO mnesis.events \
          (stream_id, version, event_type, schema_version, payload, metadata) \
-         VALUES ($1, $2::text::numeric, $3, $4, $5, $6) \
-         RETURNING global_seq, txid::text",
+         VALUES ($1, $2::pg_catalog.text::pg_catalog.numeric, $3, $4, $5, $6) \
+         RETURNING global_seq, txid::pg_catalog.text",
     )
     .bind(number)
     .bind(row.version().as_u64().to_string())
@@ -508,7 +508,7 @@ async fn read_head(
     id: &StreamKey,
 ) -> Result<Option<(i64, Option<String>)>, PostgresError> {
     sqlx::query_as(
-        "SELECT number, (SELECT pg_catalog.max(version)::text FROM mnesis.events \
+        "SELECT number, (SELECT pg_catalog.max(version)::pg_catalog.text FROM mnesis.events \
          WHERE stream_id OPERATOR(pg_catalog.=) number) \
          FROM mnesis.keys WHERE value OPERATOR(pg_catalog.=) $1",
     )
