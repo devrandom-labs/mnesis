@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.4](https://github.com/devrandom-labs/mnesis/compare/mnesis-store-testing-v0.5.3...mnesis-store-testing-v0.5.4) - 2026-12-04
+
+### Added
+
+- *(store)* commit commands under stream ownership and recover original receipts ([#424](https://github.com/devrandom-labs/mnesis/pull/424))
+
+### Other
+
+- release v0.5.3 ([#408](https://github.com/devrandom-labs/mnesis/pull/408))
+
 ## [0.5.3](https://github.com/devrandom-labs/mnesis/compare/mnesis-store-testing-v0.5.2...mnesis-store-testing-v0.5.3) - 2026-10-20
 
 ### Other
