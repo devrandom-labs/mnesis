@@ -122,3 +122,6 @@ allow_attributes_without_reason = "deny"
 
 [workspace.metadata.crane]
 name = "mnesis"
+
+[profile.dev]
+debug = 0
