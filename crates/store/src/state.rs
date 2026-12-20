@@ -481,9 +481,9 @@ mod shared_delegation_tests {
     use alloc::vec::Vec;
     use core::convert::Infallible;
     use core::num::NonZeroU32;
-    use std::sync::Mutex;
 
     use mnesis::{Id, Version};
+    use parking_lot::Mutex;
 
     use super::{CodecSnapshotStore, Hydrated, SnapshotStore};
     use crate::JsonCodec;
@@ -517,18 +517,13 @@ mod shared_delegation_tests {
             _id: &impl Id,
             schema_version: NonZeroU32,
         ) -> Result<Hydrated<Vec<u8>, Version>, Self::Error> {
-            let guard = self.saved.lock().expect("test lock not poisoned");
-            Ok(match guard.as_ref() {
+            let snapshot = self.saved.lock().clone();
+            Ok(match snapshot {
                 None => Hydrated::Absent,
-                Some((stored_schema, _, _)) if *stored_schema != schema_version => {
-                    Hydrated::Stale {
-                        stored_schema: *stored_schema,
-                    }
+                Some((stored_schema, _, _)) if stored_schema != schema_version => {
+                    Hydrated::Stale { stored_schema }
                 }
-                Some((_, position, bytes)) => Hydrated::Found {
-                    position: *position,
-                    state: bytes.clone(),
-                },
+                Some((_, position, state)) => Hydrated::Found { position, state },
             })
         }
 
@@ -539,8 +534,7 @@ mod shared_delegation_tests {
             position: Version,
             state: &Vec<u8>,
         ) -> Result<(), Self::Error> {
-            let mut guard = self.saved.lock().expect("test lock not poisoned");
-            *guard = Some((schema_version, position, state.clone()));
+            *self.saved.lock() = Some((schema_version, position, state.clone()));
             Ok(())
         }
     }
@@ -551,7 +545,8 @@ mod shared_delegation_tests {
     }
 
     #[test]
-    fn store_and_arc_codec_delegate_codec_snapshot_store_without_wrappers() {
+    fn store_and_arc_codec_delegate_codec_snapshot_store_without_wrappers()
+    -> Result<(), alloc::boxed::Box<dyn core::error::Error>> {
         let store = Store::new(SingleSlotStore::default());
         let codec = JsonCodec::default();
         let cloned_codec = codec;
@@ -561,21 +556,17 @@ mod shared_delegation_tests {
         let id = TestId("counter-1");
 
         futures::executor::block_on(async {
-            let initial: Hydrated<CounterState, Version> = typed
-                .hydrate(&id, schema)
-                .await
-                .expect("initial hydrate succeeds");
+            let initial: Hydrated<CounterState, Version> = typed.hydrate(&id, schema).await?;
             assert_eq!(initial, Hydrated::Absent);
 
             typed
                 .commit(&id, schema, Version::INITIAL, &CounterState { total: 42 })
-                .await
-                .expect("commit succeeds");
+                .await?;
 
-            let restored = CodecSnapshotStore::new(store, cloned_codec)
-                .hydrate(&id, schema)
-                .await
-                .expect("restored hydrate succeeds");
+            let restored: Hydrated<CounterState, Version> =
+                CodecSnapshotStore::new(store, cloned_codec)
+                    .hydrate(&id, schema)
+                    .await?;
             assert_eq!(
                 restored,
                 Hydrated::Found {
@@ -583,6 +574,7 @@ mod shared_delegation_tests {
                     state: CounterState { total: 42 },
                 }
             );
-        });
+            Ok(())
+        })
     }
 }
