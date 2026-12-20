@@ -119,3 +119,42 @@ async fn stale_schema_preserves_revision_without_decoding_incompatible_bytes() {
         }
     );
 }
+
+#[tokio::test]
+async fn store_and_arc_delegate_checkpoint_store_without_wrappers() {
+    use std::sync::Arc;
+
+    use mnesis_store::Store;
+
+    let raw = Arc::new(InMemoryCheckpointStore::<Vec<u8>, u64>::new());
+    let store = Store::new(Arc::clone(&raw));
+    let id = StreamKey::from_slice(b"shared-checkpoint");
+    let schema = NonZeroU32::MIN;
+
+    let via_store = CodecSnapshotStore::new(store, Arc::new(JsonCodec::default()));
+    let revision = via_store
+        .commit_checkpoint(
+            &id,
+            CheckpointWrite {
+                expected: None,
+                schema_version: schema,
+                position: 7,
+                state: &99_u64,
+                mode: CheckpointMode::Advance,
+            },
+        )
+        .await
+        .unwrap();
+
+    let via_arc = CodecSnapshotStore::new(raw, JsonCodec::default());
+    let restored: CheckpointHydrated<u64, u64> =
+        via_arc.hydrate_checkpoint(&id, schema).await.unwrap();
+    assert_eq!(
+        restored,
+        CheckpointHydrated::Found {
+            revision,
+            position: 7,
+            state: 99,
+        }
+    );
+}

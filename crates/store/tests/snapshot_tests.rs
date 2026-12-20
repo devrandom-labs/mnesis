@@ -277,4 +277,38 @@ mod builder_tests {
             .snapshot_on_read(true)
             .build();
     }
+
+    #[tokio::test]
+    async fn store_and_arc_delegate_codec_snapshot_store_without_wrappers() {
+        use std::sync::Arc;
+
+        use mnesis_store::JsonCodec;
+        use mnesis_store::state::CodecSnapshotStore;
+
+        let raw = Arc::new(InMemorySnapshotStore::<Vec<u8>, Version>::new());
+        let store = Store::new(Arc::clone(&raw));
+        let codec = JsonCodec::default();
+        let copied_codec = codec;
+        let shared_codec = Arc::new(copied_codec);
+        let id = TestId("shared-counter".into());
+
+        let via_store = CodecSnapshotStore::new(store.clone(), Arc::clone(&shared_codec));
+        assert_eq!(
+            via_store.hydrate(&id, SV1).await.unwrap(),
+            Hydrated::<u64, Version>::Absent
+        );
+        via_store
+            .commit(&id, SV1, Version::INITIAL, &42_u64)
+            .await
+            .unwrap();
+
+        let via_arc = CodecSnapshotStore::new(raw, copied_codec);
+        assert_eq!(
+            via_arc.hydrate(&id, SV1).await.unwrap(),
+            Hydrated::Found {
+                position: Version::INITIAL,
+                state: 42_u64,
+            }
+        );
+    }
 }
