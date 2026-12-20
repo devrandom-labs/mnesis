@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/devrandom-labs/mnesis/compare/mnesis-store-v0.7.0...mnesis-store-v0.8.0) - 2026-12-20
+
+### Added
+
+- *(store)* delegate SnapshotStore/CheckpointStore on Store<T> and Arc<T>, Encode/Decode on Arc<C>, and Clone/Copy on SerdeCodec ([#430](https://github.com/devrandom-labs/mnesis/pull/430))
+
 ## [0.7.0](https://github.com/devrandom-labs/mnesis/compare/mnesis-store-v0.6.0...mnesis-store-v0.7.0) - 2026-12-04
 
 ### Added
