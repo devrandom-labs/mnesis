@@ -38,6 +38,8 @@
 //! the unsized archived types (`Archived<MyEvent>`, `[u8]`, `str`) are
 //! representable.
 
+use alloc::sync::Arc;
+
 use crate::envelope::PersistedEnvelope;
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -68,6 +70,14 @@ pub trait Encode<E: ?Sized>: Send + Sync + 'static {
     ///
     /// Returns `Self::Error` if the value cannot be serialized.
     fn encode(&self, event: &E) -> Result<bytes::Bytes, Self::Error>;
+}
+
+impl<E: ?Sized, C: Encode<E> + ?Sized> Encode<E> for Arc<C> {
+    type Error = C::Error;
+
+    fn encode(&self, event: &E) -> Result<bytes::Bytes, Self::Error> {
+        (**self).encode(event)
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -125,6 +135,18 @@ pub trait Decode<E: ?Sized>: Send + Sync + 'static {
     /// Returns `Self::Error` if the payload is invalid (e.g. failed archive
     /// validation for rkyv) or does not match the type discriminant.
     fn decode<'a>(&'a self, env: &'a PersistedEnvelope) -> Result<Self::Output<'a>, Self::Error>;
+}
+
+impl<E: ?Sized, C: Decode<E> + ?Sized> Decode<E> for Arc<C> {
+    type Output<'a>
+        = C::Output<'a>
+    where
+        Self: 'a;
+    type Error = C::Error;
+
+    fn decode<'a>(&'a self, env: &'a PersistedEnvelope) -> Result<Self::Output<'a>, Self::Error> {
+        (**self).decode(env)
+    }
 }
 
 /// An **owning** codec: `decode` yields a fully-owned `E` that borrows nothing
@@ -213,6 +235,7 @@ pub mod serde {
     /// // Or construct manually with any SerdeFormat:
     /// let codec = SerdeCodec::new(Json);
     /// ```
+    #[derive(Clone, Copy)]
     pub struct SerdeCodec<F> {
         format: F,
     }

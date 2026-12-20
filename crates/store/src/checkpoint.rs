@@ -1,10 +1,13 @@
 //! Conditional persistence for projection state. Unlike aggregate snapshot
 //! caches, a projection must reject stale writers and position regressions.
 
+use alloc::sync::Arc;
 use core::future::Future;
 use core::num::{NonZeroU32, NonZeroU64};
 
 use mnesis::Id;
+
+use crate::store::Store;
 
 /// One atomic checkpoint read, including its revision for a subsequent write.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +142,46 @@ impl<S, P, CS: CheckpointStore<S, P>> CheckpointStore<S, P> for &CS {
         write: CheckpointWrite<'_, S, P>,
     ) -> impl Future<Output = Result<NonZeroU64, CheckpointError<Self::Error>>> + Send {
         CS::commit_checkpoint(self, id, write)
+    }
+}
+
+impl<S, P, CS: CheckpointStore<S, P> + ?Sized> CheckpointStore<S, P> for Arc<CS> {
+    type Error = CS::Error;
+
+    fn hydrate_checkpoint(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+    ) -> impl Future<Output = Result<CheckpointHydrated<S, P>, Self::Error>> + Send {
+        (**self).hydrate_checkpoint(id, schema_version)
+    }
+
+    fn commit_checkpoint(
+        &self,
+        id: &impl Id,
+        write: CheckpointWrite<'_, S, P>,
+    ) -> impl Future<Output = Result<NonZeroU64, CheckpointError<Self::Error>>> + Send {
+        (**self).commit_checkpoint(id, write)
+    }
+}
+
+impl<S, P, CS: CheckpointStore<S, P>> CheckpointStore<S, P> for Store<CS> {
+    type Error = CS::Error;
+
+    fn hydrate_checkpoint(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+    ) -> impl Future<Output = Result<CheckpointHydrated<S, P>, Self::Error>> + Send {
+        self.raw().hydrate_checkpoint(id, schema_version)
+    }
+
+    fn commit_checkpoint(
+        &self,
+        id: &impl Id,
+        write: CheckpointWrite<'_, S, P>,
+    ) -> impl Future<Output = Result<NonZeroU64, CheckpointError<Self::Error>>> + Send {
+        self.raw().commit_checkpoint(id, write)
     }
 }
 

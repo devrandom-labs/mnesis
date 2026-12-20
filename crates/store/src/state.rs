@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::num::{NonZeroU32, NonZeroU64};
@@ -6,6 +7,7 @@ use mnesis::{Id, Version};
 
 use crate::checkpoint::{CheckpointError, CheckpointHydrated, CheckpointStore, CheckpointWrite};
 use crate::codec::{Decode, Encode, OwningCodec};
+use crate::store::Store;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SnapshotStore<S, P> — atomic state + position persistence
@@ -142,6 +144,60 @@ where
         state: &S,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         (**self).commit(id, schema_version, position, state)
+    }
+}
+
+impl<S, P, T> SnapshotStore<S, P> for Arc<T>
+where
+    S: Send + Sync,
+    P: Send,
+    T: SnapshotStore<S, P> + ?Sized,
+{
+    type Error = T::Error;
+
+    fn hydrate(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+    ) -> impl Future<Output = Result<Hydrated<S, P>, Self::Error>> + Send {
+        (**self).hydrate(id, schema_version)
+    }
+
+    fn commit(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+        position: P,
+        state: &S,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        (**self).commit(id, schema_version, position, state)
+    }
+}
+
+impl<S, P, T> SnapshotStore<S, P> for Store<T>
+where
+    S: Send + Sync,
+    P: Send,
+    T: SnapshotStore<S, P>,
+{
+    type Error = T::Error;
+
+    fn hydrate(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+    ) -> impl Future<Output = Result<Hydrated<S, P>, Self::Error>> + Send {
+        self.raw().hydrate(id, schema_version)
+    }
+
+    fn commit(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+        position: P,
+        state: &S,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.raw().commit(id, schema_version, position, state)
     }
 }
 
@@ -417,4 +473,116 @@ pub enum CodecSnapshotStoreError<S, EncErr, DecErr> {
     /// labels (≤64 bytes via `Id::to_label`) and snapshot bytes ≤ 4 GiB.
     #[error("envelope synthesis error: {0}")]
     EnvelopeSynthesis(#[source] crate::envelope::ForDecodeError),
+}
+
+#[cfg(all(test, feature = "json"))]
+mod shared_delegation_tests {
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::convert::Infallible;
+    use core::num::NonZeroU32;
+    use std::sync::Mutex;
+
+    use mnesis::{Id, Version};
+
+    use super::{CodecSnapshotStore, Hydrated, SnapshotStore};
+    use crate::JsonCodec;
+    use crate::store::Store;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct TestId(&'static str);
+
+    impl AsRef<[u8]> for TestId {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_bytes()
+        }
+    }
+
+    impl core::fmt::Display for TestId {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct SingleSlotStore {
+        saved: Mutex<Option<(NonZeroU32, Version, Vec<u8>)>>,
+    }
+
+    impl SnapshotStore<Vec<u8>, Version> for SingleSlotStore {
+        type Error = Infallible;
+
+        async fn hydrate(
+            &self,
+            _id: &impl Id,
+            schema_version: NonZeroU32,
+        ) -> Result<Hydrated<Vec<u8>, Version>, Self::Error> {
+            let guard = self.saved.lock().expect("test lock not poisoned");
+            Ok(match guard.as_ref() {
+                None => Hydrated::Absent,
+                Some((stored_schema, _, _)) if *stored_schema != schema_version => {
+                    Hydrated::Stale {
+                        stored_schema: *stored_schema,
+                    }
+                }
+                Some((_, position, bytes)) => Hydrated::Found {
+                    position: *position,
+                    state: bytes.clone(),
+                },
+            })
+        }
+
+        async fn commit(
+            &self,
+            _id: &impl Id,
+            schema_version: NonZeroU32,
+            position: Version,
+            state: &Vec<u8>,
+        ) -> Result<(), Self::Error> {
+            let mut guard = self.saved.lock().expect("test lock not poisoned");
+            *guard = Some((schema_version, position, state.clone()));
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct CounterState {
+        total: i64,
+    }
+
+    #[test]
+    fn store_and_arc_codec_delegate_codec_snapshot_store_without_wrappers() {
+        let store = Store::new(SingleSlotStore::default());
+        let codec = JsonCodec::default();
+        let cloned_codec = codec;
+        let shared_codec = Arc::new(cloned_codec);
+        let typed = CodecSnapshotStore::new(store.clone(), Arc::clone(&shared_codec));
+        let schema = NonZeroU32::MIN;
+        let id = TestId("counter-1");
+
+        futures::executor::block_on(async {
+            let initial: Hydrated<CounterState, Version> = typed
+                .hydrate(&id, schema)
+                .await
+                .expect("initial hydrate succeeds");
+            assert_eq!(initial, Hydrated::Absent);
+
+            typed
+                .commit(&id, schema, Version::INITIAL, &CounterState { total: 42 })
+                .await
+                .expect("commit succeeds");
+
+            let restored = CodecSnapshotStore::new(store, cloned_codec)
+                .hydrate(&id, schema)
+                .await
+                .expect("restored hydrate succeeds");
+            assert_eq!(
+                restored,
+                Hydrated::Found {
+                    position: Version::INITIAL,
+                    state: CounterState { total: 42 },
+                }
+            );
+        });
+    }
 }
