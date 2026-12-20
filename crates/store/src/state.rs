@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::num::{NonZeroU32, NonZeroU64};
@@ -6,6 +7,7 @@ use mnesis::{Id, Version};
 
 use crate::checkpoint::{CheckpointError, CheckpointHydrated, CheckpointStore, CheckpointWrite};
 use crate::codec::{Decode, Encode, OwningCodec};
+use crate::store::Store;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SnapshotStore<S, P> — atomic state + position persistence
@@ -142,6 +144,60 @@ where
         state: &S,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         (**self).commit(id, schema_version, position, state)
+    }
+}
+
+impl<S, P, T> SnapshotStore<S, P> for Arc<T>
+where
+    S: Send + Sync,
+    P: Send,
+    T: SnapshotStore<S, P> + ?Sized,
+{
+    type Error = T::Error;
+
+    fn hydrate(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+    ) -> impl Future<Output = Result<Hydrated<S, P>, Self::Error>> + Send {
+        (**self).hydrate(id, schema_version)
+    }
+
+    fn commit(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+        position: P,
+        state: &S,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        (**self).commit(id, schema_version, position, state)
+    }
+}
+
+impl<S, P, T> SnapshotStore<S, P> for Store<T>
+where
+    S: Send + Sync,
+    P: Send,
+    T: SnapshotStore<S, P>,
+{
+    type Error = T::Error;
+
+    fn hydrate(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+    ) -> impl Future<Output = Result<Hydrated<S, P>, Self::Error>> + Send {
+        self.raw().hydrate(id, schema_version)
+    }
+
+    fn commit(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+        position: P,
+        state: &S,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.raw().commit(id, schema_version, position, state)
     }
 }
 
