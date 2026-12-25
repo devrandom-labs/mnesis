@@ -6,7 +6,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use mnesis::Id;
 use mnesis_store::checkpoint::{
-    CheckpointError, CheckpointHydrated, CheckpointStore, CheckpointWrite,
+    CheckpointError, CheckpointHydrated, CheckpointRejection, CheckpointStore, CheckpointWrite,
 };
 use tokio::sync::RwLock;
 
@@ -35,6 +35,43 @@ impl<S, P> InMemoryCheckpointStore<S, P> {
         Self {
             records: RwLock::new(HashMap::new()),
         }
+    }
+}
+
+impl<S, P> InMemoryCheckpointStore<S, P>
+where
+    S: Clone + Send + Sync + 'static,
+    P: Copy + Ord + Send + Sync + 'static,
+{
+    /// Compare and replace one record under a single write lock.
+    ///
+    /// In-memory storage cannot fail, so the bare rejection is the only error;
+    /// each [`CheckpointStore`] impl lifts it into its own error type.
+    pub(crate) async fn replace(
+        &self,
+        id: &impl Id,
+        write: CheckpointWrite<'_, S, P>,
+    ) -> Result<NonZeroU64, CheckpointRejection> {
+        // Clone before locking. An application Clone panic cannot replace an
+        // existing checkpoint or occur after successful revision validation.
+        let state = write.state.clone();
+        let mut records = self.records.write().await;
+        let key = id.as_ref();
+        let current = records
+            .get(key)
+            .map(|record| (record.revision, record.schema_version, record.position));
+        let revision = write.next_revision(current)?;
+        records.insert(
+            key.to_vec(),
+            Record {
+                revision,
+                schema_version: write.schema_version,
+                position: write.position,
+                state,
+            },
+        );
+        drop(records);
+        Ok(revision)
     }
 }
 
@@ -70,25 +107,7 @@ where
         id: &impl Id,
         write: CheckpointWrite<'_, S, P>,
     ) -> Result<NonZeroU64, CheckpointError<Self::Error>> {
-        // Clone before locking. An application Clone panic cannot replace an
-        // existing checkpoint or occur after successful revision validation.
-        let state = write.state.clone();
-        let mut records = self.records.write().await;
-        let current = records
-            .get(id.as_ref())
-            .map(|record| (record.revision, record.schema_version, record.position));
-        let revision = write.next_revision(current)?;
-        records.insert(
-            id.as_ref().to_vec(),
-            Record {
-                revision,
-                schema_version: write.schema_version,
-                position: write.position,
-                state,
-            },
-        );
-        drop(records);
-        Ok(revision)
+        Ok(self.replace(id, write).await?)
     }
 }
 
