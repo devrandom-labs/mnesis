@@ -2,10 +2,13 @@
 //!
 //! [`InMemoryStore`] implements the full adapter surface —
 //! [`RawEventStore`], [`WakeSource`] (via [`mnesis_wake::StreamNotifiers`]),
-//! `StreamLister`/`AtomicAppend` behind the `export`/`import` features — and
-//! [`InMemorySnapshotStore`] implements `SnapshotStore`. Together they are the
-//! reference in-process adapter: business-logic tests, examples, and the
-//! white-box tests of `mnesis-store` itself all run on them.
+//! `StreamLister`/`AtomicAppend` behind the `export`/`import` features, and
+//! `SnapshotStore`/`CheckpointStore` over byte state for both [`Version`] and
+//! [`InMemoryAllPos`] positions. [`InMemorySnapshotStore`] and
+//! [`InMemoryCheckpointStore`] provide the same two contracts standalone, for
+//! any state and position type. Together they are the reference in-process
+//! adapter: business-logic tests, examples, and the white-box tests of
+//! `mnesis-store` itself all run on them.
 //!
 //! Like every adapter, rows are built via `mnesis_store::wire::encode_frame`,
 //! so the stored bytes are the canonical frame format (payload 16-byte
@@ -32,6 +35,7 @@ mod checkpoint;
 mod export;
 mod inbox;
 mod snapshot;
+mod state;
 
 pub use checkpoint::InMemoryCheckpointStore;
 #[cfg(feature = "export")]
@@ -188,6 +192,11 @@ impl Default for Inner {
 /// [`StreamKey`], the `$all` counter, and the `$all` index together). Includes
 /// optimistic concurrency and sequential version validation.
 ///
+/// Also implements `SnapshotStore` and `CheckpointStore` over `Vec<u8>` state,
+/// each for [`Version`] and [`InMemoryAllPos`] positions. The four combinations
+/// are separate namespaces: one id can hold a record in each, and a write to
+/// one never touches another. They are locked independently of the event log.
+///
 /// # Limitations vs real adapters
 ///
 /// `InMemoryStore` is useful for testing business logic but cannot
@@ -206,6 +215,10 @@ pub struct InMemoryStore {
     inner: Arc<Mutex<Inner>>,
     notifiers: Arc<StreamNotifiers>,
     batch_size: BatchSize,
+    version_snapshots: InMemorySnapshotStore<Vec<u8>, Version>,
+    all_snapshots: InMemorySnapshotStore<Vec<u8>, InMemoryAllPos>,
+    version_checkpoints: InMemoryCheckpointStore<Vec<u8>, Version>,
+    all_checkpoints: InMemoryCheckpointStore<Vec<u8>, InMemoryAllPos>,
 }
 
 impl InMemoryStore {
@@ -222,6 +235,10 @@ impl InMemoryStore {
             inner: Arc::new(Mutex::new(Inner::default())),
             notifiers: StreamNotifiers::new(),
             batch_size,
+            version_snapshots: InMemorySnapshotStore::new(),
+            all_snapshots: InMemorySnapshotStore::new(),
+            version_checkpoints: InMemoryCheckpointStore::new(),
+            all_checkpoints: InMemoryCheckpointStore::new(),
         }
     }
 
