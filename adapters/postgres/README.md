@@ -117,10 +117,20 @@ before an acquisition deadline expires.
 Opening validates the schema before returning. The listener starts in the
 background; opening does not promise its first LISTEN has completed. Reads and
 subscription rescans work while notifications are unavailable. Clones share
-one listener; last-handle drop aborts it. Drop active cursors and store handles
-before calling `pool.close().await` when the application owns the pool.
-Dropping a store leaves that pool usable. SQLx pool closure waits for outstanding
-leases, so application tasks must release their own leases and export sessions.
+one listener; last-handle drop aborts it.
+
+`store.close().await` stops the listener and waits for it to finish. It also
+closes the pool of a store opened from a URL with `connect` or `connect_with`.
+Drop every other clone first: otherwise `close` returns
+`PostgresError::OutstandingHandles` with the live handle count, consumes only the
+handle it was called on, and leaves the remaining clones working. Streams do not
+count as handles; one left open fails on its next page once the pool is closed.
+
+A store built with `from_pool` or `from_pool_with_limits` never closes the
+caller's pool, whether it is closed or dropped. Drop active cursors and store
+handles before calling `pool.close().await` on such a pool. SQLx pool closure
+waits for outstanding leases, so application tasks must release their own leases
+and export sessions.
 Native tests verify bounded close even while the server remains stopped.
 ## Diagnostics
 
@@ -173,12 +183,21 @@ and explicit migration reject incompatible settings with
 them with a weaker policy. Replication guarantees require a separate tested
 deployment profile.
 
+`PostgresStore::migrate_url`, `connect` and `connect_with` open their own sessions
+and raise `synchronous_commit` from `off` to `on` in each one, including
+replacement connections. They change no other mode: `local`, `remote_write` and
+`remote_apply` stay as configured. The change is limited to those sessions; server,
+database and role defaults are untouched. `fsync=off` and `full_page_writes=off`
+are server settings that a session cannot repair, so they still reject.
+`migrate`, `from_pool` and `from_pool_with_limits` use the caller's sessions as
+configured and reject `synchronous_commit=off`.
+
 Every event, atomic import, snapshot and checkpoint write runs deferred
 constraints before checking its transaction's settings and issuing COMMIT. This
 also checks replacement pool connections and settings changed by write triggers.
-A durability rejection rolls back the write and its new keys. The caller's pool
-settings are not changed. Keep the server and storage profile fixed while writers
-run; these checks do not certify administrative changes or storage hardware.
+A durability rejection rolls back the write and its new keys. A caller-supplied
+pool's settings are not changed. Keep the server and storage profile fixed while
+writers run; these checks do not certify administrative changes or storage hardware.
 
 An error before issuing COMMIT leaves this owned transaction uncommitted.
 After COMMIT is sent, `CommitUnknown` retains the original cause and requires
@@ -202,8 +221,33 @@ Licensed under your choice of [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LIC
 
 ## Migrations
 
-Before runtime open, run `PostgresStore::migrate(&migration_pool).await` using an
-administrative pool. `connect`, `from_pool` and `from_pool_with_limits` validate
+Before runtime open, install or upgrade the schema with the migration role. Use
+`PostgresStore::migrate_url(url).await`, which opens one administrative connection
+and closes it before returning, or `PostgresStore::migrate(&migration_pool).await`
+with a pool you configure, for example to set maintenance deadlines.
+
+The URL functions need no direct `sqlx` dependency:
+
+```rust,ignore
+use std::time::Duration;
+use mnesis_postgres::{Limits, PostgresPoolConfig, PostgresPoolSize, PostgresStore};
+
+PostgresStore::migrate_url(&migration_url).await?;
+
+let config = PostgresPoolConfig {
+    max_connections: PostgresPoolSize::new(8).ok_or("pool needs two connections")?,
+    acquire_timeout: Duration::from_secs(2),
+};
+let store = PostgresStore::connect_with(&runtime_url, config, Limits::default()).await?;
+// ... use the store, then drop its clones ...
+store.close().await?;
+```
+
+`PostgresPoolSize` rejects fewer than two connections, because the listener
+occupies one. `PostgresStore::connect(url)` uses `PostgresPoolConfig::standard()`
+(10 connections, 30-second acquire timeout) and default `Limits`.
+
+`connect`, `connect_with`, `from_pool` and `from_pool_with_limits` validate
 migration checksums and the installed shape without changing the schema. They
 reject an absent, incompatible or newer schema. Runtime roles need `USAGE` on
 `mnesis`, `SELECT` on `mnesis._sqlx_migrations`, `SELECT, INSERT` on `mnesis.events`

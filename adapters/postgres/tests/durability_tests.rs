@@ -69,8 +69,7 @@ async fn asynchronous_connection_settings_reject_before_runtime_open() {
     assert_eq!(disabled, "off");
     let rejection = PostgresStore::from_pool(asynchronous.clone())
         .await
-        .err()
-        .expect("asynchronous commit must reject the durable runtime profile");
+        .expect_err("asynchronous commit must reject the durable runtime profile");
     rejected(&rejection);
     asynchronous.close().await;
     healthy.close().await;

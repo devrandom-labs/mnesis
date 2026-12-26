@@ -28,6 +28,7 @@ mod schema;
 mod store;
 mod wake;
 
+pub use builder::{PostgresPoolConfig, PostgresPoolSize};
 pub use error::PostgresError;
 pub use history::History;
 pub use limits::Limits;

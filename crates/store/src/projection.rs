@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::iter;
 use core::num::{NonZeroU32, NonZeroU64};
 
@@ -78,6 +79,54 @@ pub trait Projector: Send + Sync + 'static {
     ) -> Result<Self::State, Self::Error> {
         let _ = key;
         self.apply(state, event)
+    }
+
+    /// Whether this projector folds events of `event_type` from `stream`.
+    ///
+    /// Lets a host reading a shared `$all` log discard unrelated envelopes
+    /// before decoding them. The host makes this call: on `false`, skip the
+    /// decode and pass the position to [`Projection::record_skipped`].
+    /// [`Projection::advance`] receives an already decoded item and does not
+    /// consult this filter.
+    ///
+    /// The answer must depend only on the arguments and fixed configuration.
+    /// Skipped positions become durable, so widening the filter later requires
+    /// a [`Projection::rebuild`] to fold events that were already skipped.
+    ///
+    /// The default accepts everything.
+    fn accepts(&self, _stream: &StreamKey, _event_type: &str) -> bool {
+        true
+    }
+}
+
+/// Shares one projector across reloads without requiring `P: Clone`.
+///
+/// Every method forwards, including the defaulted ones, so overrides of
+/// [`Projector::apply_attributed`] and [`Projector::accepts`] stay in effect.
+impl<P: Projector> Projector for Arc<P> {
+    type Event = P::Event;
+    type State = P::State;
+    type Error = P::Error;
+
+    fn initial(&self) -> Self::State {
+        (**self).initial()
+    }
+
+    fn apply(&self, state: Self::State, event: &Self::Event) -> Result<Self::State, Self::Error> {
+        (**self).apply(state, event)
+    }
+
+    fn apply_attributed(
+        &self,
+        state: Self::State,
+        key: Option<&StreamKey>,
+        event: &Self::Event,
+    ) -> Result<Self::State, Self::Error> {
+        (**self).apply_attributed(state, key, event)
+    }
+
+    fn accepts(&self, stream: &StreamKey, event_type: &str) -> bool {
+        (**self).accepts(stream, event_type)
     }
 }
 
@@ -173,7 +222,7 @@ pub struct Projection<I, P: Projector, Trig, CS, Pos = Version> {
     revision: Option<NonZeroU64>,
     /// Last successfully acknowledged durable position.
     checkpoint: Option<Pos>,
-    /// Last successfully folded position, including the unpersisted tail.
+    /// Last folded or skipped position, including the unpersisted tail.
     observed: Option<Pos>,
     /// Set before starting any write, cleared only after successful acknowledgment.
     reload_required: bool,
@@ -320,7 +369,7 @@ where
         self.checkpoint
     }
 
-    /// Last successfully folded position, including any unpersisted tail.
+    /// Last folded or skipped position, including any unpersisted tail.
     ///
     /// Use this to reopen a cursor while continuing the same healthy instance.
     /// Reloaded instances instead start from their durable checkpoint.
@@ -353,11 +402,8 @@ where
     where
         It: Positioned<Event = P::Event, Pos = Pos>,
     {
-        self.state()?;
         let (position, key, decoded) = item.into_parts();
-        if self.observed.is_some_and(|previous| position <= previous) {
-            return Err(ProjectionError::NonIncreasingPosition);
-        }
+        self.ensure_next(position)?;
         let state = self.state.take().ok_or(ProjectionStateError::Poisoned)?;
         let folded = self
             .projector
@@ -374,8 +420,37 @@ where
         Ok(())
     }
 
+    /// Move past an item this projection does not fold, leaving state unchanged.
+    ///
+    /// Call this for envelopes rejected by [`Projector::accepts`]. The next
+    /// [`flush`](Self::flush) persists the unchanged state at the newer position,
+    /// so a restart does not rescan the skipped items. Neither the projector nor
+    /// the persistence trigger runs; the host decides when to flush a long run
+    /// of skipped items.
+    ///
+    /// # Errors
+    /// Rejects duplicates/regressions without changing the observed position.
+    /// Rejects poisoned or uncertain instances, as [`advance`](Self::advance) does.
+    pub fn record_skipped(
+        &mut self,
+        position: Pos,
+    ) -> Result<(), ProjectionError<P::Error, CS::Error>> {
+        self.ensure_next(position)?;
+        self.observed = Some(position);
+        Ok(())
+    }
+
+    /// Require a usable instance and a position strictly after the last observed.
+    fn ensure_next(&self, position: Pos) -> Result<(), ProjectionError<P::Error, CS::Error>> {
+        self.state()?;
+        if self.observed.is_some_and(|previous| position <= previous) {
+            return Err(ProjectionError::NonIncreasingPosition);
+        }
+        Ok(())
+    }
+
     /// Persist the owned state and its unpersisted observed position together.
-    /// A no-op when a healthy instance has no unpersisted events.
+    /// A no-op when a healthy instance has observed nothing new.
     ///
     /// # Errors
     /// Rejects poisoned or uncertain instances. A checkpoint failure requires
@@ -442,7 +517,7 @@ pub enum ProjectionError<PErr, SErr> {
     /// The instance cannot be reused after fold/write failure or cancellation.
     #[error(transparent)]
     State(#[from] ProjectionStateError),
-    /// The input repeated or regressed the last successfully folded position.
+    /// The input repeated or regressed the last folded or skipped position.
     #[error("projection position did not increase")]
     NonIncreasingPosition,
 }

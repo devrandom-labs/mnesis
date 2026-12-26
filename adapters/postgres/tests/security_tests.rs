@@ -325,8 +325,7 @@ async fn verified_tls_rejects_a_wrong_authority_and_hostname_without_losing_the_
     )
     .await
     .unwrap()
-    .err()
-    .expect("wrong CA must reject");
+    .expect_err("wrong CA must reject");
     redacted(&authority_error);
     assert!(
         matches!(&authority_error, PostgresError::Sqlx(sqlx::Error::Io(cause))
@@ -340,8 +339,7 @@ async fn verified_tls_rejects_a_wrong_authority_and_hostname_without_losing_the_
     )
     .await
     .unwrap()
-    .err()
-    .expect("certificate without IP SAN must reject");
+    .expect_err("certificate without IP SAN must reject");
     redacted(&hostname_error);
     assert!(
         matches!(&hostname_error, PostgresError::Sqlx(sqlx::Error::Io(cause))
@@ -362,8 +360,7 @@ async fn verified_tls_preserves_authentication_errors_and_rejects_plaintext() {
     let error = timeout(Duration::from_secs(5), PostgresStore::connect(&wrong))
         .await
         .unwrap()
-        .err()
-        .expect("wrong password must reject");
+        .expect_err("wrong password must reject");
     redacted(&error);
     assert!(
         matches!(&error, PostgresError::Sqlx(sqlx::Error::Database(cause))
@@ -375,8 +372,7 @@ async fn verified_tls_preserves_authentication_errors_and_rejects_plaintext() {
     let rejected = timeout(Duration::from_secs(5), PostgresStore::connect(&plaintext))
         .await
         .unwrap()
-        .err()
-        .expect("hostnossl reject must refuse plaintext");
+        .expect_err("hostnossl reject must refuse plaintext");
     redacted(&rejected);
     assert!(
         matches!(&rejected, PostgresError::Sqlx(sqlx::Error::Database(cause))
