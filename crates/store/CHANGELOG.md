@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2](https://github.com/devrandom-labs/mnesis/compare/mnesis-store-v0.8.1...mnesis-store-v0.8.2) - 2026-12-26
+
+### Added
+
+- *(store,postgres)* add projection skip/Arc delegation and sqlx-free PostgresStore lifecycle ([#437](https://github.com/devrandom-labs/mnesis/pull/437))
+
+### Other
+
+- release v0.8.1 ([#435](https://github.com/devrandom-labs/mnesis/pull/435))
+
 ## [0.8.1](https://github.com/devrandom-labs/mnesis/compare/mnesis-store-v0.8.0...mnesis-store-v0.8.1) - 2026-12-25
 
 ### Other
