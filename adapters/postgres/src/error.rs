@@ -93,6 +93,14 @@ pub enum PostgresError {
     #[error("listen/notify wake setup failed: {0}")]
     Wake(#[source] sqlx::Error),
 
+    /// Explicit close was requested while other store clones were still live.
+    #[error("cannot close postgres store: {count} handles remain, including this one")]
+    OutstandingHandles { count: usize },
+
+    /// The notification listener stopped unexpectedly; retain its task failure.
+    #[error("listener task failed: {0}")]
+    ListenerTask(#[source] tokio::task::JoinError),
+
     /// A consistent export request could not be admitted to its closed view.
     #[cfg(feature = "export")]
     #[error("export request unavailable: {0}")]
