@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,7 +54,7 @@ const HINT_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Shared, `Arc`-owned interior of a [`PostgresStore`].
 ///
-/// One `Inner` is created per `from_pool`; every [`PostgresStore`] clone shares
+/// One `Inner` is created per opened store; every [`PostgresStore`] clone shares
 /// it. The `LISTEN/NOTIFY` listener task lives exactly as long as this `Inner`:
 /// [`Drop`] aborts it, so the background connection is released when the last
 /// clone of the store is dropped — a test that creates and drops many stores
@@ -69,8 +70,12 @@ struct Inner {
     /// keeps `LISTEN/NOTIFY` a thin transport that merely *hints* "scan sooner".
     notifiers: Arc<StreamNotifiers>,
     /// The background `PgListener` task's handle. Aborted on drop so the task
-    /// (and its dedicated connection) stops with the store.
-    listener_task: JoinHandle<()>,
+    /// (and its dedicated connection) stops with the store. `None` only once
+    /// [`PostgresStore::close`] has taken it to await the stopped task.
+    listener_task: Option<JoinHandle<()>>,
+    /// Whether the store opened `pool` itself, so `close` must also close it.
+    /// A pool supplied by the caller stays open.
+    owns_pool: bool,
 }
 
 impl Drop for Inner {
@@ -79,7 +84,9 @@ impl Drop for Inner {
         // connection for the life of the task; aborting here prevents a
         // per-store connection leak across the many create/drop cycles the
         // tests perform.
-        self.listener_task.abort();
+        if let Some(listener) = &self.listener_task {
+            listener.abort();
+        }
     }
 }
 
@@ -96,12 +103,27 @@ pub struct PostgresStore {
     inner: Arc<Inner>,
 }
 
+/// Omits the pool so connection settings never reach logs.
+impl fmt::Debug for PostgresStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresStore")
+            .field("history", &self.inner.history)
+            .field("limits", &self.inner.limits)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PostgresStore {
     /// Assemble a store from a pool: build the wake registry, spawn the single
     /// `LISTEN/NOTIFY` listener task, and wrap it all in the shared [`Inner`].
     ///
-    /// Called by [`from_pool`](Self::from_pool) *after* the schema is ensured.
-    pub(crate) fn assemble(pool: PgPool, limits: Limits, history: History) -> Self {
+    /// Called by the constructors *after* the schema is validated.
+    pub(crate) fn assemble(
+        pool: PgPool,
+        limits: Limits,
+        history: History,
+        owns_pool: bool,
+    ) -> Self {
         let notifiers = StreamNotifiers::new();
         let listener_task = spawn_listener(pool.clone(), Arc::clone(&notifiers));
         Self {
@@ -110,9 +132,37 @@ impl PostgresStore {
                 limits,
                 history,
                 notifiers,
-                listener_task,
+                listener_task: Some(listener_task),
+                owns_pool,
             }),
         }
+    }
+
+    /// Stop the `LISTEN/NOTIFY` task, then close the pool if this store opened it.
+    ///
+    /// Stores from [`connect`](Self::connect) and
+    /// [`connect_with`](Self::connect_with) own their pool. Closing waits for
+    /// connections leased by operations still in flight; streams left open fail
+    /// on their next page. Stores from [`from_pool`](Self::from_pool) and
+    /// [`from_pool_with_limits`](Self::from_pool_with_limits) leave the
+    /// caller's pool open.
+    ///
+    /// # Errors
+    /// Returns [`PostgresError::OutstandingHandles`] while other clones are
+    /// live. That call consumes only its own handle: the remaining clones keep
+    /// working and the last one can close. Returns
+    /// [`PostgresError::ListenerTask`] if the listener panicked, after closing
+    /// an owned pool.
+    pub async fn close(self) -> Result<(), PostgresError> {
+        let mut inner =
+            Arc::try_unwrap(self.inner).map_err(|shared| PostgresError::OutstandingHandles {
+                count: Arc::strong_count(&shared),
+            })?;
+        let stopped = stop_listener(inner.listener_task.take()).await;
+        if inner.owns_pool {
+            inner.pool.close().await;
+        }
+        stopped
     }
 
     /// The connection pool. `pub(crate)` for the sibling modules (`builder`,
@@ -472,6 +522,41 @@ fn validate_bytes(lengths: &[usize], limits: Limits) -> Result<(), PostgresError
         return Err(PostgresError::RowLimit { actual, limit });
     }
     Ok(())
+}
+
+async fn stop_listener(listener_task: Option<JoinHandle<()>>) -> Result<(), PostgresError> {
+    let Some(listener) = listener_task else {
+        return Ok(());
+    };
+    listener.abort();
+    match listener.await {
+        Err(fault) if !fault.is_cancelled() => Err(PostgresError::ListenerTask(fault)),
+        Ok(()) | Err(_) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[allow(
+    clippy::panic,
+    reason = "inject listener task panic to verify join fault classification"
+)]
+async fn stop_listener_reports_panicked_task_and_ignores_cancellation() {
+    assert!(stop_listener(None).await.is_ok());
+
+    let cancelled = tokio::spawn(std::future::pending::<()>());
+    assert!(stop_listener(Some(cancelled)).await.is_ok());
+
+    let panicked = tokio::spawn(async {
+        panic!("simulated listener panic");
+    });
+    while !panicked.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    assert!(matches!(
+        stop_listener(Some(panicked)).await,
+        Err(PostgresError::ListenerTask(_))
+    ));
 }
 
 #[cfg(all(test, target_pointer_width = "64"))]
