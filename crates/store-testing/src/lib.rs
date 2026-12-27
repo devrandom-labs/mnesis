@@ -31,6 +31,12 @@
 //!   `Stale`, never decode garbage.
 //! - [`policy`] — `PolicyInbox`: consistent point observations, policy
 //!   replacement, write fences and recovery using the existing command ledger.
+//! - [`table`] — [`StateTableStore`](mnesis_store::table::StateTableStore),
+//!   [`AtomicProjectionStore`](mnesis_store::table::AtomicProjectionStore), and
+//!   [`AllWatermarkStore`](mnesis_store::store::AllWatermarkStore): operational
+//!   key/value tables with ABA-free revisions and optional expiry, atomic
+//!   checkpoint-plus-table projection commits, and the settled `$all`
+//!   readable-head barrier.
 //!
 //! The rest of this page is the **writing-a-store-adapter guide**. Sections
 //! 1–4 restate the seam's contract in one place (the trait docs in
@@ -109,6 +115,27 @@
 //!   `Found` (position + state). State and position commit **together**: the
 //!   trait has no "save state alone", and your implementation must persist
 //!   the pair atomically so a half-write is unrepresentable.
+//! - [`StateTableStore`](mnesis_store::table::StateTableStore) — mutable,
+//!   non-event-sourced operational tables beside the event log. Every `Put`
+//!   assigns a strictly increasing store-wide `NonZeroU64` revision that is
+//!   never reused across deletes, distinct tables, or reopens (gaps after
+//!   rolled-back transactions are permitted). Keys are ordered as unsigned
+//!   `[u8]` (`1..=MAX_TABLE_KEY_LEN`), table ids are validated to
+//!   `1..=MAX_TABLE_ID_LEN` across all four methods, scans stop at the row
+//!   limit or before exceeding `MAX_TABLE_SCAN_BYTES` (always yielding at least
+//!   one matching row and `next_after = None` when no matching rows remain),
+//!   and `scan_expired_entries` yields rows with `expires_at <= as_of` in
+//!   ascending `(expires_at, key)` order.
+//! - [`AtomicProjectionStore<P>`](mnesis_store::table::AtomicProjectionStore) —
+//!   commits a conditional [`CheckpointWrite`](mnesis_store::checkpoint::CheckpointWrite)
+//!   together with optional `tables_to_clear` (valid only under
+//!   `CheckpointMode::Rebuild`, cleared *before* evaluating `tables`
+//!   preconditions) and multiple `ScopedTableBatch`es in one ACID transaction.
+//! - [`AllWatermarkStore`](mnesis_store::store::AllWatermarkStore) —
+//!   `await_readable_head` returns `None` on an empty store and otherwise
+//!   returns a settled `AllPosition` covering every append completed before the
+//!   call, waiting out any overlapping lower-position transaction so no event
+//!   can ever become visible at or below the returned head afterwards.
 //!
 //! Consumers never call you directly — they go through the `Store<S>`
 //! handle, repositories, and subscriptions, all generic over the seam.
@@ -326,6 +353,20 @@
 //!   closures: `open` (the usual factory shape) and `reopen`
 //!   (`Fn(S, C) -> Fut<Output = (S, C)>`), which consumes the prior pair so
 //!   it can drop the store before reopening the same storage.
+//! - [`conformance_state_table!`] — `StateTableStore` CRUD, isolation, ABA-free
+//!   revisions, preconditions, intra-batch aliasing, lexicographic/byte-capped
+//!   scans, expiry index paging/cleanup, defensive boundaries, and concurrent
+//!   CAS linearizability.
+//! - [`conformance_atomic_projection!`] — `AtomicProjectionStore<P>` atomic
+//!   multi-table commits, full rollback on checkpoint or table rejections,
+//!   pre-condition clearing on `CheckpointMode::Rebuild`, and concurrent
+//!   deadlock-free writer/reader isolation.
+//! - [`conformance_all_watermark!`] — `AllWatermarkStore` empty and
+//!   digit-boundary (`9 -> 10`, `999 -> 1000`) monotonicity plus concurrent
+//!   settled-head prefix immutability.
+//! - [`conformance_state_table_lifecycle!`] — persistent `StateTableStore`
+//!   close/reopen preservation of entries, expiry index, and post-delete
+//!   revision watermarks.
 //!
 //! ## `skip_unless:` for environment-gated adapters
 //!
@@ -386,6 +427,7 @@ pub mod linearizability;
 pub mod policy;
 pub mod row;
 pub mod sequence;
+pub mod table;
 
 #[cfg(feature = "atomic-append")]
 pub mod atomic;
@@ -712,6 +754,180 @@ macro_rules! conformance_policy_inbox {
             $crate::__conformance_case!(policy, fences, $factory, $skip);
             $crate::__conformance_case!(policy, observations, $factory, $skip);
             $crate::__conformance_case!(multi_thread: policy, compare_race, $factory, $skip);
+        }
+    };
+}
+
+/// Run the operational [`StateTableStore`](mnesis_store::table::StateTableStore)
+/// contract against a fresh store per case.
+#[macro_export]
+macro_rules! conformance_state_table {
+    (factory: $factory:expr $(,)?) => {
+        $crate::conformance_state_table! { factory: $factory, skip_unless: || true }
+    };
+    (factory: $factory:expr, skip_unless: $skip:expr $(,)?) => {
+        mod conformance_state_table {
+            #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
+            use super::*;
+
+            $crate::__conformance_case!(
+                table,
+                put_get_delete_and_table_isolation,
+                $factory,
+                $skip
+            );
+            $crate::__conformance_case!(
+                table,
+                aba_monotonic_revisions_across_delete_and_tables,
+                $factory,
+                $skip
+            );
+            $crate::__conformance_case!(
+                table,
+                preconditions_absent_present_revision_and_rollback,
+                $factory,
+                $skip
+            );
+            $crate::__conformance_case!(
+                table,
+                intra_batch_sequential_aliasing,
+                $factory,
+                $skip
+            );
+            $crate::__conformance_case!(
+                table,
+                lexicographic_range_prefix_and_paging,
+                $factory,
+                $skip
+            );
+            $crate::__conformance_case!(
+                table,
+                expiry_index_ordering_cursor_and_cleanup,
+                $factory,
+                $skip
+            );
+            $crate::__conformance_case!(
+                table,
+                defensive_boundaries_table_id_and_entry_too_large,
+                $factory,
+                $skip
+            );
+            $crate::__conformance_case!(
+                multi_thread: table,
+                concurrent_absent_and_cas_linearizability,
+                $factory,
+                $skip
+            );
+        }
+    };
+}
+
+/// Run the [`AtomicProjectionStore`](mnesis_store::table::AtomicProjectionStore)
+/// contract against a fresh store per case, driven by two ascending sample
+/// positions `(p1, p2)` of the checkpoint's position type `P`.
+#[macro_export]
+macro_rules! conformance_atomic_projection {
+    (factory: $factory:expr, positions: ($p1:expr, $p2:expr) $(,)?) => {
+        $crate::conformance_atomic_projection! {
+            factory: $factory,
+            positions: ($p1, $p2),
+            skip_unless: || true,
+        }
+    };
+    (factory: $factory:expr, positions: ($p1:expr, $p2:expr), skip_unless: $skip:expr $(,)?) => {
+        mod conformance_atomic_projection {
+            #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
+            use super::*;
+
+            #[tokio::test]
+            async fn atomic_commit_and_rollback_on_checkpoint_or_table_rejection() {
+                if !($skip)() {
+                    return;
+                }
+                $crate::table::atomic_commit_and_rollback_on_checkpoint_or_table_rejection(
+                    &$factory, $p1, $p2,
+                )
+                .await;
+            }
+
+            #[tokio::test]
+            async fn rebuild_clears_tables_before_evaluating_preconditions() {
+                if !($skip)() {
+                    return;
+                }
+                $crate::table::rebuild_clears_tables_before_evaluating_preconditions(
+                    &$factory, $p1, $p2,
+                )
+                .await;
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn concurrent_atomic_checkpoint_and_table_readers() {
+                if !($skip)() {
+                    return;
+                }
+                $crate::table::concurrent_atomic_checkpoint_and_table_readers(&$factory, $p1, $p2)
+                    .await;
+            }
+        }
+    };
+}
+
+/// Run the [`AllWatermarkStore`](mnesis_store::store::AllWatermarkStore)
+/// readable-head barrier contract against a fresh store per case.
+#[macro_export]
+macro_rules! conformance_all_watermark {
+    (factory: $factory:expr $(,)?) => {
+        $crate::conformance_all_watermark! { factory: $factory, skip_unless: || true }
+    };
+    (factory: $factory:expr, skip_unless: $skip:expr $(,)?) => {
+        mod conformance_all_watermark {
+            #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
+            use super::*;
+
+            $crate::__conformance_case!(table, empty_and_monotonic_readable_head, $factory, $skip);
+            $crate::__conformance_case!(
+                multi_thread: table,
+                concurrent_appends_never_appear_at_or_below_settled_head,
+                $factory,
+                $skip
+            );
+        }
+    };
+}
+
+/// Run the persistent state-table close/reopen lifecycle contract.
+#[macro_export]
+macro_rules! conformance_state_table_lifecycle {
+    (open: $open:expr, reopen: $reopen:expr $(,)?) => {
+        $crate::conformance_state_table_lifecycle! {
+            open: $open,
+            reopen: $reopen,
+            skip_unless: || true,
+        }
+    };
+    (open: $open:expr, reopen: $reopen:expr, skip_unless: $skip:expr $(,)?) => {
+        mod conformance_state_table_lifecycle {
+            #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
+            use super::*;
+
+            #[tokio::test]
+            async fn reopen_preserves_table_entries_and_expiry_index() {
+                if !($skip)() {
+                    return;
+                }
+                $crate::table::reopen_preserves_table_entries_and_expiry_index(&$open, &$reopen)
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn reopen_preserves_revision_watermark_after_delete() {
+                if !($skip)() {
+                    return;
+                }
+                $crate::table::reopen_preserves_revision_watermark_after_delete(&$open, &$reopen)
+                    .await;
+            }
         }
     };
 }
