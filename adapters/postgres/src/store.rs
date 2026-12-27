@@ -9,7 +9,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::{BoxStream, try_unfold};
-use mnesis::{ErrorId, Id, Version};
+use mnesis::{ErrorId, Version};
 use mnesis_store::StreamKey;
 use mnesis_store::envelope::PersistedEnvelope;
 use mnesis_store::error::{AppendError, AppendValidationError};
@@ -34,6 +34,10 @@ use crate::{History, Limits, durability};
 mod atomic;
 
 mod inbox;
+
+mod table;
+
+mod watermark;
 
 #[cfg(feature = "snapshot")]
 mod snapshot;
@@ -578,7 +582,7 @@ fn caller_byte_overflow_is_distinct_from_persisted_corruption() {
 
 async fn read_key(
     conn: &mut sqlx::PgConnection,
-    id: &impl Id,
+    id: &(impl AsRef<[u8]> + Sync + ?Sized),
 ) -> Result<Option<i64>, PostgresError> {
     sqlx::query_scalar("SELECT number FROM mnesis.keys WHERE value OPERATOR(pg_catalog.=) $1")
         .bind(id.as_ref())
@@ -600,7 +604,10 @@ async fn read_head(
 }
 
 /// Resolve a missing binary key with native exact equality under hash collisions.
-async fn create_key(conn: &mut sqlx::PgConnection, id: &impl Id) -> Result<i64, PostgresError> {
+async fn create_key(
+    conn: &mut sqlx::PgConnection,
+    id: &(impl AsRef<[u8]> + Sync + ?Sized),
+) -> Result<i64, PostgresError> {
     let inserted = sqlx::query_scalar(
         "INSERT INTO mnesis.keys (value) VALUES ($1) \
          ON CONFLICT ON CONSTRAINT keys_value_key DO NOTHING RETURNING number",

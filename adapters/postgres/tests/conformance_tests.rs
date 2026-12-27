@@ -14,10 +14,11 @@ fn have_db() -> bool {
     std::env::var("DATABASE_URL").is_ok()
 }
 
-/// Fresh store over a truncated events table. Only called when `have_db()`.
+/// Fresh store over truncated tables. Only called when `have_db()`.
 async fn open_fresh() -> (PostgresStore, ()) {
     let url = std::env::var("DATABASE_URL").expect("guarded by skip_unless");
     let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(12)
         .connect(&url)
         .await
         .expect("connect pool");
@@ -31,11 +32,46 @@ async fn open_fresh() -> (PostgresStore, ()) {
     let store = PostgresStore::from_pool(pool.clone())
         .await
         .expect("from_pool");
-    sqlx::query("TRUNCATE mnesis.inbox_policies, mnesis.commands, mnesis.authorities, mnesis.events RESTART IDENTITY")
-        .execute(&pool)
-        .await
-        .expect("truncate events");
+    sqlx::raw_sql(
+        "TRUNCATE mnesis.state_entries, mnesis.inbox_policies, mnesis.commands, \
+         mnesis.authorities, mnesis.events, mnesis.snapshots, mnesis.checkpoints, \
+         mnesis.keys RESTART IDENTITY; \
+         ALTER SEQUENCE mnesis.state_revision_seq RESTART WITH 1",
+    )
+    .execute(&pool)
+    .await
+    .expect("truncate store tables");
     (store, ())
+}
+
+async fn reopen_existing(store: PostgresStore, (): ()) -> (PostgresStore, ()) {
+    drop(store);
+    let url = std::env::var("DATABASE_URL").expect("guarded by skip_unless");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(12)
+        .connect(&url)
+        .await
+        .expect("reconnect pool");
+    let reopened = PostgresStore::from_pool(pool).await.expect("from_pool");
+    (reopened, ())
+}
+
+#[cfg(feature = "projection")]
+async fn sample_position(txid: u64, seq: u64) -> PgAllPos {
+    let url = std::env::var("DATABASE_URL").expect("guarded by skip_unless");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .expect("connect pool");
+    PostgresStore::migrate(&pool).await.unwrap();
+    let store = PostgresStore::from_pool(pool.clone())
+        .await
+        .expect("from_pool");
+    let history = store.history();
+    drop(store);
+    pool.close().await;
+    PgAllPos::new(history, txid, seq)
 }
 
 mnesis_store_testing::conformance_command_inbox! {
@@ -52,16 +88,30 @@ mnesis_store_testing::conformance! {
 // "Reopen" = a brand-new pool + store over the same database (no truncate!).
 mnesis_store_testing::conformance_lifecycle! {
     open: open_fresh,
-    reopen: |store: PostgresStore, (): ()| async move {
-        drop(store);
-        let url = std::env::var("DATABASE_URL").expect("guarded by skip_unless");
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect(&url)
-            .await
-            .expect("reconnect pool");
-        let reopened = PostgresStore::from_pool(pool).await.expect("from_pool");
-        (reopened, ())
-    },
+    reopen: reopen_existing,
+    skip_unless: have_db,
+}
+
+mnesis_store_testing::conformance_state_table! {
+    factory: open_fresh,
+    skip_unless: have_db,
+}
+
+mnesis_store_testing::conformance_all_watermark! {
+    factory: open_fresh,
+    skip_unless: have_db,
+}
+
+mnesis_store_testing::conformance_state_table_lifecycle! {
+    open: open_fresh,
+    reopen: reopen_existing,
+    skip_unless: have_db,
+}
+
+#[cfg(feature = "projection")]
+mnesis_store_testing::conformance_atomic_projection! {
+    factory: open_fresh,
+    positions: (sample_position(1, 5).await, sample_position(2, 1).await),
     skip_unless: have_db,
 }
 

@@ -4,7 +4,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use mnesis::{ErrorId, Id};
 use mnesis_store::checkpoint::{
-    CheckpointError, CheckpointHydrated, CheckpointStore, CheckpointWrite,
+    CheckpointError, CheckpointHydrated, CheckpointRejection, CheckpointStore, CheckpointWrite,
 };
 use sqlx::PgConnection;
 
@@ -98,8 +98,9 @@ async fn lock(
     history: History,
 ) -> Result<Option<(NonZeroU64, NonZeroU32, PgAllPos)>, PostgresError> {
     sqlx::query_as::<_, Metadata>(
-        "SELECT revision::text AS revision, schema_version, txid::text AS txid, global_seq::text AS global_seq, history \
-         FROM mnesis.checkpoints WHERE key = $1 FOR UPDATE",
+        "SELECT revision::pg_catalog.text AS revision, schema_version, txid::pg_catalog.text AS txid, \
+         global_seq::pg_catalog.text AS global_seq, history \
+         FROM mnesis.checkpoints WHERE key OPERATOR(pg_catalog.=) $1 FOR UPDATE",
     )
     .bind(key)
     .fetch_optional(connection)
@@ -109,8 +110,121 @@ async fn lock(
     .transpose()
 }
 
-const fn storage(source: sqlx::Error) -> CheckpointError<PostgresError> {
-    CheckpointError::Store(PostgresError::Sqlx(source))
+/// A failed step of a checkpoint write, before the caller's error type is known.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum WriteError {
+    #[error(transparent)]
+    Store(#[from] PostgresError),
+    #[error(transparent)]
+    Rejected(#[from] CheckpointRejection),
+}
+
+impl From<WriteError> for CheckpointError<PostgresError> {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::Store(source) => Self::Store(source),
+            WriteError::Rejected(rejection) => Self::Rejected(rejection),
+        }
+    }
+}
+
+/// A validated write whose checkpoint row, if any, stays locked by the caller's
+/// transaction until [`save`](Self::save). Claiming inserts nothing.
+pub(super) struct Claim<'a, I> {
+    id: &'a I,
+    write: CheckpointWrite<'a, Vec<u8>, PgAllPos>,
+    history: History,
+    key: Option<i64>,
+    exists: bool,
+    revision: NonZeroU64,
+}
+
+impl<'a, I: Id> Claim<'a, I> {
+    pub(super) async fn acquire(
+        conn: &mut PgConnection,
+        id: &'a I,
+        write: CheckpointWrite<'a, Vec<u8>, PgAllPos>,
+        history: History,
+    ) -> Result<Self, WriteError> {
+        let key = read_key(conn, id).await?;
+        let current = match key {
+            Some(number) => lock(conn, number, id, history).await?,
+            None => None,
+        };
+        let revision = write.next_revision(current)?;
+        Ok(Self {
+            id,
+            write,
+            history,
+            key,
+            exists: current.is_some(),
+            revision,
+        })
+    }
+
+    /// The checkpoint's name while it has no key yet.
+    #[cfg(feature = "projection")]
+    pub(super) fn missing_key(&self) -> Option<&'a [u8]> {
+        self.key.is_none().then(|| self.id.as_ref())
+    }
+
+    /// Use a key the caller created for [`missing_key`](Self::missing_key).
+    #[cfg(feature = "projection")]
+    pub(super) const fn assign_key(&mut self, created: i64) {
+        self.key = Some(created);
+    }
+
+    pub(super) async fn save(self, conn: &mut PgConnection) -> Result<NonZeroU64, WriteError> {
+        let key = match self.key {
+            Some(number) => number,
+            None => create_key(conn, self.id).await?,
+        };
+        let statement = if self.exists {
+            "UPDATE mnesis.checkpoints SET revision = $2::pg_catalog.text::pg_catalog.numeric, \
+             schema_version = $3, txid = $4::pg_catalog.text::pg_catalog.numeric, \
+             global_seq = $5::pg_catalog.text::pg_catalog.numeric, state = $6, history = $7 \
+             WHERE key OPERATOR(pg_catalog.=) $1 RETURNING key"
+        } else {
+            "INSERT INTO mnesis.checkpoints (key, revision, schema_version, txid, global_seq, state, history) \
+             VALUES ($1, $2::pg_catalog.text::pg_catalog.numeric, $3, $4::pg_catalog.text::pg_catalog.numeric, \
+             $5::pg_catalog.text::pg_catalog.numeric, $6, $7) \
+             ON CONFLICT (key) DO NOTHING RETURNING key"
+        };
+        let saved = sqlx::query(statement)
+            .bind(key)
+            .bind(self.revision.get().to_string())
+            .bind(i64::from(self.write.schema_version.get()))
+            .bind(self.write.position.txid().to_string())
+            .bind(self.write.position.seq().to_string())
+            .bind(self.write.state)
+            .bind(self.write.position.history().as_bytes())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(PostgresError::Sqlx)?;
+        if saved.is_none() {
+            // A lost creation observes the winner. Suppression with no winner
+            // must never acknowledge a write, even when revision policy permits it.
+            let winner = lock(conn, key, self.id, self.history).await?;
+            self.write.next_revision(winner)?;
+            return Err(PostgresError::Sqlx(sqlx::Error::RowNotFound).into());
+        }
+        Ok(self.revision)
+    }
+}
+
+impl PostgresStore {
+    /// Check everything about a checkpoint write that needs no database.
+    pub(super) fn check_checkpoint(
+        &self,
+        id: &impl Id,
+        write: &CheckpointWrite<'_, Vec<u8>, PgAllPos>,
+    ) -> Result<(), PostgresError> {
+        self.history().check(write.position.history())?;
+        validate_bytes(
+            &[id.as_ref().len(), write.state.len(), 16],
+            self.inner.limits,
+        )
+    }
 }
 
 impl CheckpointStore<Vec<u8>, PgAllPos> for PostgresStore {
@@ -123,12 +237,14 @@ impl CheckpointStore<Vec<u8>, PgAllPos> for PostgresStore {
     ) -> Result<CheckpointHydrated<Vec<u8>, PgAllPos>, PostgresError> {
         let limit = i64::from(self.inner.limits.bytes.get());
         let row = sqlx::query_as::<_, Row>(
-            "SELECT c.revision::text AS revision, c.schema_version, c.txid::text AS txid, c.global_seq::text AS global_seq, c.history, \
-             pg_catalog.octet_length(k.value)::bigint + pg_catalog.octet_length(c.state)::bigint + 48 AS size, \
-             CASE WHEN c.schema_version = $2 AND c.history = $4 AND \
-                 pg_catalog.octet_length(k.value)::bigint + pg_catalog.octet_length(c.state)::bigint + 48 <= $3 \
-                 THEN c.state END AS state \
-             FROM mnesis.checkpoints c JOIN mnesis.keys k ON k.number = c.key \
+            "SELECT c.revision::pg_catalog.text AS revision, c.schema_version, c.txid::pg_catalog.text AS txid, \
+             c.global_seq::pg_catalog.text AS global_seq, c.history, sizes.size, \
+             CASE WHEN c.schema_version OPERATOR(pg_catalog.=) $2 AND c.history OPERATOR(pg_catalog.=) $4 \
+                 AND sizes.size OPERATOR(pg_catalog.<=) $3 THEN c.state END AS state \
+             FROM mnesis.checkpoints c JOIN mnesis.keys k ON k.number OPERATOR(pg_catalog.=) c.key \
+             CROSS JOIN LATERAL (SELECT pg_catalog.octet_length(k.value)::pg_catalog.int8 \
+                 OPERATOR(pg_catalog.+) pg_catalog.octet_length(c.state)::pg_catalog.int8 \
+                 OPERATOR(pg_catalog.+) 48 AS size) sizes \
              WHERE k.value OPERATOR(pg_catalog.=) $1",
         )
         .bind(id.as_ref()).bind(i64::from(schema_version.get())).bind(limit).bind(self.history().as_bytes())
@@ -148,61 +264,17 @@ impl CheckpointStore<Vec<u8>, PgAllPos> for PostgresStore {
         id: &impl Id,
         write: CheckpointWrite<'_, Vec<u8>, PgAllPos>,
     ) -> Result<NonZeroU64, CheckpointError<PostgresError>> {
-        self.history()
-            .check(write.position.history())
+        self.check_checkpoint(id, &write)
             .map_err(CheckpointError::Store)?;
-        validate_bytes(
-            &[id.as_ref().len(), write.state.len(), 16],
-            self.inner.limits,
-        )
-        .map_err(CheckpointError::Store)?;
-        let mut tx = self.pool().begin().await.map_err(storage)?;
-        let key = match read_key(&mut tx, id)
+        let mut tx = self
+            .pool()
+            .begin()
             .await
-            .map_err(CheckpointError::Store)?
-        {
-            Some(number) => number,
-            None => create_key(&mut tx, id)
-                .await
-                .map_err(CheckpointError::Store)?,
-        };
-        let current = lock(&mut tx, key, id, self.history())
-            .await
-            .map_err(CheckpointError::Store)?;
-        let revision = write.next_revision(current)?;
-        let statement = match current {
-            Some(_) => {
-                "UPDATE mnesis.checkpoints SET revision = $2::text::numeric, \
-                schema_version = $3, txid = $4::text::numeric, global_seq = $5::text::numeric, \
-                state = $6, history = $7 WHERE key = $1 RETURNING key"
-            }
-            None => {
-                "INSERT INTO mnesis.checkpoints (key, revision, schema_version, txid, global_seq, state, history) \
-                VALUES ($1, $2::text::numeric, $3, $4::text::numeric, $5::text::numeric, $6, $7) \
-                ON CONFLICT (key) DO NOTHING RETURNING key"
-            }
-        };
-        let saved = sqlx::query(statement)
-            .bind(key)
-            .bind(revision.get().to_string())
-            .bind(i64::from(write.schema_version.get()))
-            .bind(write.position.txid().to_string())
-            .bind(write.position.seq().to_string())
-            .bind(write.state)
-            .bind(write.position.history().as_bytes())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(storage)?;
-        if saved.is_none() {
-            // A lost creation observes the winner. Suppression with no winner
-            // must never acknowledge a write, even when revision policy permits it.
-            write.next_revision(
-                lock(&mut tx, key, id, self.history())
-                    .await
-                    .map_err(CheckpointError::Store)?,
-            )?;
-            return Err(storage(sqlx::Error::RowNotFound));
-        }
+            .map_err(|source| CheckpointError::Store(PostgresError::Sqlx(source)))?;
+        let revision = Claim::acquire(&mut tx, id, write, self.history())
+            .await?
+            .save(&mut tx)
+            .await?;
         durability::commit(tx)
             .await
             .map_err(CheckpointError::Store)?;

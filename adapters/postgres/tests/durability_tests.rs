@@ -15,6 +15,7 @@ use std::num::NonZeroU64;
 use std::process::Command;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::TryStreamExt;
 use mnesis::Version;
 use mnesis_postgres::{PgAllPos, PostgresError, PostgresStore};
@@ -26,6 +27,9 @@ use mnesis_store::checkpoint::{
 use mnesis_store::import::{AtomicAppend, AtomicAppendError, PlannedAppend};
 #[cfg(feature = "snapshot")]
 use mnesis_store::state::{Hydrated, SnapshotStore};
+#[cfg(feature = "projection")]
+use mnesis_store::table::{AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch};
+use mnesis_store::table::{StateTableStore, TableBatch, TableError, TableKey};
 use mnesis_store::{
     AppendError, PendingBatch, PendingEnvelope, RawEventStore, StreamKey, pending_envelope,
 };
@@ -111,7 +115,7 @@ impl Fixture {
             .await
             .unwrap();
         PostgresStore::migrate(&admin).await.unwrap();
-        sqlx::raw_sql("TRUNCATE mnesis.events, mnesis.snapshots, mnesis.checkpoints, mnesis.commands, mnesis.authorities, mnesis.inbox_policies, mnesis.keys RESTART IDENTITY")
+        sqlx::raw_sql("TRUNCATE mnesis.state_entries, mnesis.events, mnesis.snapshots, mnesis.checkpoints, mnesis.commands, mnesis.authorities, mnesis.inbox_policies, mnesis.keys RESTART IDENTITY; ALTER SEQUENCE mnesis.state_revision_seq RESTART WITH 1")
             .execute(&admin).await.unwrap();
         let runtime_options = options.application_name(&name);
         let pool = PgPoolOptions::new()
@@ -165,9 +169,9 @@ impl Fixture {
     async fn unchanged(self) {
         drop(self.store);
         self.pool.close().await;
-        let counts: (i64, i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM mnesis.events), (SELECT count(*) FROM mnesis.keys), (SELECT count(*) FROM mnesis.snapshots), (SELECT count(*) FROM mnesis.checkpoints)")
+        let counts: (i64, i64, i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM mnesis.events), (SELECT count(*) FROM mnesis.keys), (SELECT count(*) FROM mnesis.snapshots), (SELECT count(*) FROM mnesis.checkpoints), (SELECT count(*) FROM mnesis.state_entries)")
             .fetch_one(&self.admin).await.unwrap();
-        assert_eq!(counts, (1, 1, 0, 0));
+        assert_eq!(counts, (1, 1, 0, 0, 0));
         let (transaction, sequence, payload): (String, i64, Vec<u8>) =
             sqlx::query_as("SELECT txid::text, global_seq, payload FROM mnesis.events")
                 .fetch_one(&self.admin)
@@ -263,6 +267,68 @@ async fn replacement_connection_cannot_acknowledge_an_asynchronous_checkpoint() 
         .await;
     assert!(
         matches!(&result, Err(CheckpointError::Store(PostgresError::Durability { setting })) if setting.to_string() == "synchronous_commit"),
+        "{result:?}"
+    );
+    fixture.unchanged().await;
+}
+
+#[tokio::test]
+async fn replacement_connection_cannot_acknowledge_an_asynchronous_table_batch() {
+    let Some(fixture) = Fixture::replaced().await else {
+        return;
+    };
+    let mut batch = TableBatch::builder();
+    batch.put(
+        TableKey::try_from_slice(b"unflushed").unwrap(),
+        Bytes::from_static(b"unflushed table row"),
+        None,
+    );
+    let result = fixture
+        .store
+        .commit_table_batch(&StreamKey::from_bytes("rejected"), &batch.build().unwrap())
+        .await;
+    assert!(
+        matches!(&result, Err(TableError::Store(PostgresError::Durability { setting })) if setting.to_string() == "synchronous_commit"),
+        "{result:?}"
+    );
+    fixture.unchanged().await;
+}
+
+#[cfg(feature = "projection")]
+#[tokio::test]
+async fn replacement_connection_cannot_acknowledge_an_asynchronous_atomic_projection() {
+    let Some(fixture) = Fixture::replaced().await else {
+        return;
+    };
+    let table = StreamKey::from_bytes("rejected-table");
+    let mut batch = TableBatch::builder();
+    batch.put(
+        TableKey::try_from_slice(b"unflushed").unwrap(),
+        Bytes::from_static(b"unflushed projection table"),
+        None,
+    );
+    let built = batch.build().unwrap();
+    let state = b"unflushed projection".to_vec();
+    let result = fixture
+        .store
+        .commit_checkpoint_with_tables(
+            &StreamKey::from_bytes("rejected-ckpt"),
+            CheckpointWrite {
+                expected: None,
+                schema_version: NonZeroU32::MIN,
+                position: fixture.position,
+                state: &state,
+                mode: CheckpointMode::Advance,
+            },
+            &[],
+            &[ScopedTableBatch {
+                table: &table,
+                batch: &built,
+            }],
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(AtomicCheckpointError::Store(PostgresError::Durability { setting })) if setting.to_string() == "synchronous_commit"),
         "{result:?}"
     );
     fixture.unchanged().await;
@@ -428,7 +494,7 @@ async fn unsafe_server_settings_reject_runtime_and_migration_without_repair() {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
         pool.close().await;
     }
 }

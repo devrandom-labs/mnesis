@@ -7,6 +7,8 @@ use mnesis_store::BatchSize;
 /// Bytes count stream ID, event type, payload, metadata and 32 scalar bytes.
 /// Snapshot rows count ID, state and 32 scalar bytes; checkpoints use 48.
 /// Listing rows count ID and the same 32-byte scalar allowance.
+/// State table entries count only key and value; their pages follow the scan
+/// limits of [`mnesis_store::table`] rather than `rows`.
 /// A row exceeding `bytes` is rejected by writes and reported by reads without
 /// fetching its body. Raise this explicitly to read larger existing rows.
 /// Client memory also includes bounded per-row bookkeeping and frame decoding.

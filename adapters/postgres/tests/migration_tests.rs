@@ -819,3 +819,137 @@ async fn shipped_sql_rejects_legacy_mismatch_without_rust_preflight() {
         "the shipped migration must reject an incompatible legacy table itself: {result:?}"
     );
 }
+
+#[tokio::test]
+async fn opening_rejects_state_table_constraint_and_expiry_index_drift() {
+    let Some(pool) = fixture().await else { return };
+
+    sqlx::query("ALTER TABLE mnesis.state_entries DROP CONSTRAINT state_entries_revision_check")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let dropped_constraint = PostgresStore::from_pool(pool.clone()).await;
+    sqlx::query(
+        "ALTER TABLE mnesis.state_entries ADD CONSTRAINT state_entries_revision_check CHECK (revision >= 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let wrong_constraint = PostgresStore::from_pool(pool.clone()).await;
+    sqlx::raw_sql(
+        "ALTER TABLE mnesis.state_entries DROP CONSTRAINT state_entries_revision_check; \
+         ALTER TABLE mnesis.state_entries ADD CONSTRAINT state_entries_revision_check CHECK (revision > 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query("DROP INDEX mnesis.state_entries_expiry_idx")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let missing_expiry_idx = PostgresStore::from_pool(pool.clone()).await;
+    sqlx::query(
+        "CREATE INDEX state_entries_expiry_idx ON mnesis.state_entries (table_id, expires_at, entry_key)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let unpredicated_expiry_idx = PostgresStore::from_pool(pool.clone()).await;
+    // Restore before assertions.
+    sqlx::raw_sql(
+        "DROP INDEX mnesis.state_entries_expiry_idx; \
+         CREATE INDEX state_entries_expiry_idx ON mnesis.state_entries (table_id, expires_at, entry_key) \
+         WHERE expires_at IS NOT NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    drop(PostgresStore::from_pool(pool).await.unwrap());
+
+    assert!(matches!(
+        dropped_constraint,
+        Err(PostgresError::Schema { .. })
+    ));
+    assert!(matches!(
+        wrong_constraint,
+        Err(PostgresError::Schema { .. })
+    ));
+    assert!(matches!(
+        missing_expiry_idx,
+        Err(PostgresError::Schema { .. })
+    ));
+    assert!(matches!(
+        unpredicated_expiry_idx,
+        Err(PostgresError::Schema { .. })
+    ));
+}
+
+#[tokio::test]
+async fn opening_rejects_state_table_inheritance_drift() {
+    let Some(pool) = fixture().await else { return };
+
+    sqlx::raw_sql("CREATE TABLE mnesis.state_entries_child () INHERITS (mnesis.state_entries)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let child_inherited = PostgresStore::from_pool(pool.clone()).await;
+    sqlx::query("DROP TABLE mnesis.state_entries_child")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::raw_sql(
+        "CREATE TABLE mnesis.state_entries_parent (table_id bigint NOT NULL); \
+         ALTER TABLE mnesis.state_entries INHERIT mnesis.state_entries_parent",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let parent_inherited = PostgresStore::from_pool(pool.clone()).await;
+    // Restore before assertions.
+    sqlx::raw_sql(
+        "ALTER TABLE mnesis.state_entries NO INHERIT mnesis.state_entries_parent; \
+         DROP TABLE mnesis.state_entries_parent",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    drop(PostgresStore::from_pool(pool).await.unwrap());
+
+    assert!(matches!(child_inherited, Err(PostgresError::Schema { .. })));
+    assert!(matches!(
+        parent_inherited,
+        Err(PostgresError::Schema { .. })
+    ));
+}
+
+#[tokio::test]
+async fn opening_rejects_state_revision_sequence_cache_or_cycle_drift() {
+    let Some(pool) = fixture().await else { return };
+
+    sqlx::query("ALTER SEQUENCE mnesis.state_revision_seq CACHE 2")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cached = PostgresStore::from_pool(pool.clone()).await;
+    sqlx::query("ALTER SEQUENCE mnesis.state_revision_seq CACHE 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query("ALTER SEQUENCE mnesis.state_revision_seq CYCLE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cycling = PostgresStore::from_pool(pool.clone()).await;
+    // Restore before assertions.
+    sqlx::query("ALTER SEQUENCE mnesis.state_revision_seq NO CYCLE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    drop(PostgresStore::from_pool(pool).await.unwrap());
+
+    assert!(matches!(cached, Err(PostgresError::Schema { .. })));
+    assert!(matches!(cycling, Err(PostgresError::Schema { .. })));
+}

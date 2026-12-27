@@ -6,6 +6,7 @@
     reason = "native test assertions"
 )]
 
+use bytes::Bytes;
 use futures::TryStreamExt;
 use mnesis::Version;
 use mnesis_postgres::{PgAllPos, PostgresError, PostgresStore};
@@ -15,6 +16,10 @@ use mnesis_store::envelope::pending_envelope;
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
     PolicyChange, PolicyInbox, PolicyRevision, PolicyValue, Recording,
+};
+use mnesis_store::store::AllWatermarkStore;
+use mnesis_store::table::{
+    ExpiryTick, ScanLimit, StateTableStore, TableBatch, TableKey, TableRange,
 };
 use mnesis_store::{PendingBatch, RawEventStore, StreamKey};
 use sqlx::PgPool;
@@ -135,7 +140,11 @@ async fn migration_seven_retries_on_populated_schema_six_without_changing_receip
     let after: Vec<(i64, bool, Vec<u8>)> =
         sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
     assert_eq!(&after[..applied.len()], applied.as_slice());
-    assert_eq!(after.last().map(|row| (row.0, row.1)), Some((7, true)));
+    let upgraded: Vec<(i64, bool)> = after[applied.len()..]
+        .iter()
+        .map(|row| (row.0, row.1))
+        .collect();
+    assert_eq!(upgraded, [(7, true), (8, true)]);
     let foreign: String =
         sqlx::query_scalar("SELECT foreign_value FROM mnesis.saved_policy_collision")
             .fetch_one(&pool)
@@ -281,7 +290,7 @@ async fn migration_seven_rolls_back_failed_final_validation_and_keeps_step_six()
 
 #[tokio::test]
 async fn policy_validation_keeps_ordinary_indexes_and_rejects_extra_uniqueness() {
-    let Some(pool) = previous(7).await else {
+    let Some(pool) = previous(8).await else {
         return;
     };
     sqlx::query("CREATE UNIQUE INDEX policy_value_uq ON mnesis.inbox_policies (value)")
@@ -824,4 +833,186 @@ async fn version_five_stream_acquires_authority_at_its_existing_head() {
     assert_eq!(result.version, Some(Version::INITIAL));
     assert_eq!(result.position, None);
     assert!(all.try_next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn migration_eight_upgrades_populated_schema_seven_and_retries_after_collision() {
+    let Some(pool) = previous(7).await else {
+        return;
+    };
+    let id = StreamKey::from_slice(b"schema-seven\x00\xff");
+    let cmd_key = CommandKey {
+        id: [4; 32],
+        fingerprint: [5; 32],
+    };
+    let (number, txid, sequence) = populate_policy_predecessor(&pool, &id, cmd_key).await;
+    sqlx::query("INSERT INTO mnesis.inbox_policies (stream, revision, value) VALUES ($1, 3, 'saved-policy'::bytea)")
+        .bind(number)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        PostgresStore::from_pool(pool.clone()).await,
+        Err(PostgresError::Schema { .. })
+    ));
+
+    let checksums =
+        "SELECT version, success, checksum FROM mnesis._sqlx_migrations ORDER BY version";
+    let applied: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        applied.iter().map(|row| row.0).collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6, 7]
+    );
+    sqlx::raw_sql(
+        "CREATE TABLE mnesis.state_entries (foreign_value text); \
+         INSERT INTO mnesis.state_entries VALUES ('keep')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let failed = PostgresStore::migrate(&pool).await;
+    assert!(
+        matches!(failed, Err(PostgresError::Migration(MigrateError::ExecuteMigration(ref source, 8)))
+        if source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("42P07"))
+    );
+    let after_failure: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    assert_eq!(after_failure, applied);
+
+    sqlx::query("ALTER TABLE mnesis.state_entries RENAME TO saved_state_collision")
+        .execute(&pool)
+        .await
+        .unwrap();
+    PostgresStore::migrate(&pool).await.unwrap();
+    let after: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    assert_eq!(&after[..applied.len()], applied.as_slice());
+    assert_eq!(after.last().map(|row| (row.0, row.1)), Some((8, true)));
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT foreign_value FROM mnesis.saved_state_collision")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "keep"
+    );
+
+    assert_state_table_upgrade(pool, &id, cmd_key, (&txid, sequence)).await;
+}
+
+async fn assert_state_table_upgrade(
+    pool: PgPool,
+    id: &StreamKey,
+    cmd_key: CommandKey,
+    (txid, sequence): (&str, i64),
+) {
+    let store = PostgresStore::from_pool(pool.clone()).await.unwrap();
+    let expected_pos = PgAllPos::new(
+        store.history(),
+        txid.parse().unwrap(),
+        u64::try_from(sequence).unwrap(),
+    );
+    assert_eq!(
+        store.await_readable_head().await.unwrap(),
+        Some(expected_pos)
+    );
+    let observed = store.read_policy(id, Some(cmd_key)).await.unwrap();
+    let saved_policy = observed.policy.unwrap();
+    assert_eq!(
+        saved_policy.revision,
+        PolicyRevision::new(NonZeroU64::new(3).unwrap())
+    );
+    assert_eq!(saved_policy.value.as_slice(), b"saved-policy");
+
+    let table_id = StreamKey::from_bytes("upgraded-table");
+    let row_key = TableKey::try_from_slice(b"k1").unwrap();
+    let mut batch = TableBatch::builder();
+    batch.put(
+        row_key.clone(),
+        Bytes::from_static(b"v1"),
+        Some(ExpiryTick::from_raw(42)),
+    );
+    let committed = store
+        .commit_table_batch(&table_id, &batch.build().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(committed.last_revision, Some(NonZeroU64::MIN));
+    drop(store);
+
+    let reopened = PostgresStore::from_pool(pool).await.unwrap();
+    let loaded = reopened
+        .get_entry(&table_id, &row_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.value.as_ref(), b"v1");
+    assert_eq!(loaded.expires_at, Some(ExpiryTick::from_raw(42)));
+    assert_eq!(
+        reopened
+            .scan_entries(&table_id, &TableRange::all(), ScanLimit::MAX)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn migration_eight_rejects_applied_policy_drift_before_running_step_eight() {
+    let Some(pool) = previous(7).await else {
+        return;
+    };
+    let id = StreamKey::from_bytes("schema-seven-policy-drift");
+    let cmd_key = CommandKey {
+        id: [6; 32],
+        fingerprint: [7; 32],
+    };
+    let (number, txid, sequence) = populate_policy_predecessor(&pool, &id, cmd_key).await;
+    sqlx::query("INSERT INTO mnesis.inbox_policies (stream, revision, value) VALUES ($1, 3, 'saved-policy'::bytea)")
+        .bind(number)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let checksums =
+        "SELECT version, success, checksum FROM mnesis._sqlx_migrations ORDER BY version";
+    let before: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+
+    // Drift `inbox_policies` AND plant a colliding `mnesis.state_entries` relation:
+    // if `validate_applied_policy` failed to reject BEFORE step 8 executes, SQLx
+    // would hit `42P07` (`PostgresError::Migration`) instead of `PostgresError::Schema`.
+    sqlx::raw_sql(
+        "ALTER TABLE mnesis.inbox_policies DROP CONSTRAINT inbox_policies_value_check; \
+         CREATE TABLE mnesis.state_entries (collision text)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let failed = PostgresStore::migrate(&pool).await;
+    let after: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    let revision_seq: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.to_regclass('mnesis.state_revision_seq') IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        matches!(failed, Err(PostgresError::Schema { .. })),
+        "policy drift must reject before step 8 runs, got {failed:?}"
+    );
+    assert_eq!(after, before);
+    assert!(!revision_seq);
+
+    sqlx::raw_sql(
+        "DROP TABLE mnesis.state_entries; \
+         ALTER TABLE mnesis.inbox_policies ADD CONSTRAINT inbox_policies_value_check CHECK (octet_length(value) <= 4096)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    PostgresStore::migrate(&pool).await.unwrap();
+    assert_state_table_upgrade(pool, &id, cmd_key, (&txid, sequence)).await;
 }

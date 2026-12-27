@@ -16,15 +16,24 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::TryStreamExt;
 use mnesis::{ErrorId, Version};
+#[cfg(feature = "projection")]
+use mnesis_postgres::PgAllPos;
 use mnesis_postgres::{PostgresError, PostgresStore};
-#[cfg(all(feature = "projection", feature = "snapshot"))]
+#[cfg(feature = "projection")]
 use mnesis_store::checkpoint::{
     CheckpointHydrated, CheckpointMode, CheckpointStore, CheckpointWrite,
 };
 #[cfg(all(feature = "projection", feature = "snapshot"))]
 use mnesis_store::state::{Hydrated, SnapshotStore};
+use mnesis_store::store::AllWatermarkStore;
+#[cfg(feature = "projection")]
+use mnesis_store::table::{AtomicProjectionStore, ScopedTableBatch};
+use mnesis_store::table::{
+    ExpiryTick, ScanLimit, StateTableStore, TableBatch, TableKey, TableRange,
+};
 use mnesis_store::{AppendError, PendingBatch, RawEventStore, StreamKey, pending_envelope};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
@@ -199,7 +208,7 @@ impl Secure {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::raw_sql("GRANT USAGE ON SCHEMA mnesis TO pg8_runtime; GRANT SELECT ON ALL TABLES IN SCHEMA mnesis TO pg8_runtime; GRANT INSERT ON mnesis.keys, mnesis.events TO pg8_runtime; GRANT INSERT, UPDATE ON mnesis.snapshots, mnesis.checkpoints TO pg8_runtime; GRANT USAGE ON ALL SEQUENCES IN SCHEMA mnesis TO pg8_runtime")
+        sqlx::raw_sql("GRANT USAGE ON SCHEMA mnesis TO pg8_runtime; GRANT SELECT ON ALL TABLES IN SCHEMA mnesis TO pg8_runtime; GRANT INSERT ON mnesis.keys, mnesis.events TO pg8_runtime; GRANT INSERT, UPDATE ON mnesis.snapshots, mnesis.checkpoints TO pg8_runtime; GRANT INSERT, UPDATE, DELETE ON mnesis.state_entries TO pg8_runtime; GRANT USAGE ON ALL SEQUENCES IN SCHEMA mnesis TO pg8_runtime")
             .execute(&pool).await.unwrap();
         let native = Command::new("psql")
             .args([
@@ -297,6 +306,182 @@ async fn verified_tls_runtime_can_open_append_read_close_and_reopen() {
     drop(reopened);
     reopened_pool.close().await;
     admin.close().await;
+}
+
+#[tokio::test]
+async fn verified_tls_runtime_can_commit_read_and_delete_state_tables_and_await_readable_head() {
+    if std::env::var_os("DATABASE_URL").is_none() {
+        return;
+    }
+    let server = Secure::start();
+    let admin = server.prepare().await;
+    let (store, pool) = server.open().await;
+    assert_eq!(store.await_readable_head().await.unwrap(), None);
+
+    let event = pending_envelope(Version::INITIAL)
+        .event_type("SecuredWatermark")
+        .payload(b"tls-head".as_slice())
+        .build()
+        .unwrap();
+    let position = store
+        .append(
+            &StreamKey::from_bytes("tls-watermark"),
+            None,
+            PendingBatch::of(&event),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.await_readable_head().await.unwrap(), Some(position));
+
+    let table = StreamKey::from_bytes("tls-table");
+    let k1 = exercise_tls_state_table(&store, &table).await;
+    #[cfg(feature = "projection")]
+    exercise_tls_atomic_projection(&store, position).await;
+    assert_tls_state_table_ddl_denied(&pool).await;
+
+    drop(store);
+    pool.close().await;
+    let (reopened, reopened_pool) = server.open().await;
+    verify_tls_state_table_reopen_and_wipe(&reopened, &table, &k1).await;
+
+    let encrypted: Option<bool> = sqlx::query_scalar(
+        "SELECT bool_and(s.ssl) FROM pg_catalog.pg_stat_ssl s \
+         JOIN pg_catalog.pg_stat_activity a ON a.pid = s.pid WHERE a.usename = 'pg8_runtime'",
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(encrypted, Some(true));
+
+    drop(reopened);
+    reopened_pool.close().await;
+    admin.close().await;
+}
+
+async fn exercise_tls_state_table(store: &PostgresStore, table: &StreamKey) -> TableKey {
+    let k1 = TableKey::try_from_slice(b"alpha").unwrap();
+    let k2 = TableKey::try_from_slice(b"beta").unwrap();
+    let mut initial = TableBatch::builder();
+    initial
+        .put(
+            k1.clone(),
+            Bytes::from_static(b"v1"),
+            Some(ExpiryTick::from_raw(10)),
+        )
+        .put(k2.clone(), Bytes::from_static(b"v2"), None);
+    let first = store
+        .commit_table_batch(table, &initial.build().unwrap())
+        .await
+        .unwrap();
+    assert!(first.last_revision.is_some());
+
+    let mut update_and_delete = TableBatch::builder();
+    update_and_delete
+        .put(
+            k1.clone(),
+            Bytes::from_static(b"v1-updated"),
+            Some(ExpiryTick::from_raw(25)),
+        )
+        .delete(k2.clone());
+    let second = store
+        .commit_table_batch(table, &update_and_delete.build().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(second.deleted_entries, 1);
+    assert!(second.last_revision > first.last_revision);
+
+    let entry = store.get_entry(table, &k1).await.unwrap().unwrap();
+    assert_eq!(entry.value.as_ref(), b"v1-updated");
+    assert_eq!(entry.expires_at, Some(ExpiryTick::from_raw(25)));
+    assert_eq!(store.get_entry(table, &k2).await.unwrap(), None);
+    assert_eq!(
+        store
+            .scan_expired_entries(table, ExpiryTick::from_raw(25), None, ScanLimit::MAX)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    k1
+}
+
+#[cfg(feature = "projection")]
+async fn exercise_tls_atomic_projection(store: &PostgresStore, position: PgAllPos) {
+    let proj_ckpt = StreamKey::from_bytes("tls-proj-ckpt");
+    let proj_table = StreamKey::from_bytes("tls-proj-table");
+    let mut proj_batch = TableBatch::builder();
+    proj_batch.put(
+        TableKey::try_from_slice(b"row").unwrap(),
+        Bytes::from_static(b"projected"),
+        None,
+    );
+    let built = proj_batch.build().unwrap();
+    let state = b"tls-proj-state".to_vec();
+    let ckpt_rev = store
+        .commit_checkpoint_with_tables(
+            &proj_ckpt,
+            CheckpointWrite {
+                expected: None,
+                schema_version: std::num::NonZeroU32::MIN,
+                position,
+                state: &state,
+                mode: CheckpointMode::Advance,
+            },
+            &[],
+            &[ScopedTableBatch {
+                table: &proj_table,
+                batch: &built,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .hydrate_checkpoint(&proj_ckpt, std::num::NonZeroU32::MIN)
+            .await
+            .unwrap(),
+        CheckpointHydrated::Found {
+            revision: ckpt_rev,
+            position,
+            state,
+        }
+    );
+}
+
+async fn assert_tls_state_table_ddl_denied(pool: &PgPool) {
+    for statement in [
+        "TRUNCATE mnesis.state_entries",
+        "ALTER TABLE mnesis.state_entries ADD COLUMN forbidden integer",
+    ] {
+        let error = sqlx::raw_sql(statement).execute(pool).await.unwrap_err();
+        assert!(
+            matches!(&error, sqlx::Error::Database(cause) if cause.code().as_deref() == Some("42501")),
+            "{statement}: {error:?}"
+        );
+    }
+}
+
+async fn verify_tls_state_table_reopen_and_wipe(
+    reopened: &PostgresStore,
+    table: &StreamKey,
+    k1: &TableKey,
+) {
+    let scanned = reopened
+        .scan_entries(table, &TableRange::all(), ScanLimit::MAX)
+        .await
+        .unwrap();
+    assert_eq!(scanned.entries.len(), 1);
+    assert_eq!(scanned.entries[0].value.as_ref(), b"v1-updated");
+
+    let mut wipe = TableBatch::builder();
+    wipe.delete_range(TableRange::all());
+    let cleared = reopened
+        .commit_table_batch(table, &wipe.build().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(cleared.deleted_entries, 1);
+    assert_eq!(reopened.get_entry(table, k1).await.unwrap(), None);
 }
 
 fn redacted(error: &PostgresError) {
