@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2](https://github.com/devrandom-labs/mnesis/compare/mnesis-wake-v0.8.1...mnesis-wake-v0.8.2) - 2026-12-26
+
+### Other
+
+- release v0.8.2 ([#436](https://github.com/devrandom-labs/mnesis/pull/436))
+
 ## [0.8.1](https://github.com/devrandom-labs/mnesis/compare/mnesis-wake-v0.8.0...mnesis-wake-v0.8.1) - 2026-12-25
 
 ### Other
