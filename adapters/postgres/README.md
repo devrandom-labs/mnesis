@@ -440,11 +440,16 @@ autovacuum thresholds (`autovacuum_vacuum_scale_factor = 0.01`,
 `autovacuum_vacuum_threshold = 200`, `autovacuum_analyze_scale_factor = 0.02`,
 `autovacuum_analyze_threshold = 200`) on `mnesis.state_entries` so high-churn
 TTL rows do not bloat scans over durable rows sharing the table. Runtime open
-verifies that autovacuum remains enabled and at least as aggressive as those
-bounds. Rows reference their table by its number in
-`mnesis.keys`, as events, snapshots and checkpoints do. A table's first put
-assigns that number. Reads, rejected batches, and clears or deletes on an
-unwritten table never add a key. Keys are kept after a table is emptied.
+verifies that per-table autovacuum on `mnesis.state_entries` remains enabled and
+at least as aggressive as those bounds. It does not check the server-level
+setting, so keep `autovacuum = on` in the deployment configuration. Migration 9
+sets those baseline values unconditionally: after migrating, reapply any stricter
+thresholds configured on schema 8.
+
+Rows reference their table by its number in `mnesis.keys`, as events, snapshots
+and checkpoints do. A table's first put assigns that number. Reads, rejected
+batches, and clears or deletes on an unwritten table never add a key. Keys are
+kept after a table is emptied.
 
 Every put takes the next sequence value, so a
 revision is never reused, including after a delete. Rolled-back batches leave
@@ -500,13 +505,15 @@ and state table grants. A rejected checkpoint, precondition or entry changes
 nothing. After `CommitUnknown`, cancellation or a timeout, reload the checkpoint
 and rows before continuing.
 
-### Upgrading to schema 8
+### Upgrading to schemas 8 and 9
 
-Stop old clients, verify a physical backup, then run `PostgresStore::migrate`
-with the migration role. Older binaries refuse schema 8. The migration first
+Stop old clients, verify a physical backup, then run `PostgresStore::migrate` or
+`PostgresStore::migrate_url` with the migration role. Schema 9 requires this
+before runtime open, and older binaries refuse schema 9. The migration first
 validates the installed predecessor, including the inbox policy table when
-migration 7 is already applied. It then commits the new objects and their
-migration record together. Logical event export does not include state tables;
+migration 7 is already applied and the state tables when migration 8 is. It then
+commits the new objects, the autovacuum settings and their migration records
+together. Logical event export does not include state tables;
 physical backup does.
 
 ## Readable head
@@ -570,6 +577,13 @@ execution or change write settings, and it does not establish a recovery bound
 for network failures hidden from the server's kernel. Lifecycle and recovery
 profiles remain tracked in the completion PRD. Any export error means the backup
 is incomplete; normal import still requires completed format-2 chunks.
+
+Pauses between page requests can outlast the 30-second idle guard that `connect`
+and `connect_with` add when the server default
+`idle_in_transaction_session_timeout` is `0`. On those pools the read-only export
+transaction raises its local timeout to cover `lifetime`; other sessions keep the
+guard. An explicit nonzero operator timeout is preserved and can end an idle
+export before `lifetime`, as can a timeout configured on a caller-supplied pool.
 
 Compose the session with the existing `mnesis-store` CBOR feature. Keep listing
 lazy, divide long streams into bounded batches, and reuse a fixed-capacity sink

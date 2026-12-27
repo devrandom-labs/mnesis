@@ -22,8 +22,8 @@ use mnesis_store::table::{
     ExpiryTick, ScanLimit, StateTableStore, TableBatch, TableKey, TableRange,
 };
 use mnesis_store::{PendingBatch, RawEventStore, StreamKey};
-use sqlx::PgPool;
 use sqlx::migrate::{MigrateError, Migrator};
+use sqlx::{AssertSqlSafe, PgPool};
 #[cfg(feature = "projection")]
 use std::num::NonZeroU32;
 use std::num::NonZeroU64;
@@ -1071,8 +1071,19 @@ async fn assert_autovacuum_validation_boundaries(pool: &PgPool) {
         "ALTER TABLE mnesis.state_entries SET (autovacuum_analyze_scale_factor = 0.1)",
         "ALTER TABLE mnesis.state_entries SET (autovacuum_analyze_threshold = 500)",
         "ALTER TABLE mnesis.state_entries SET (autovacuum_enabled = false)",
+        "ALTER TABLE mnesis.state_entries SET (autovacuum_enabled = f)",
+        "ALTER TABLE mnesis.state_entries SET (autovacuum_vacuum_threshold = 5e2)",
+        // Octal 256 and the first integer above the bound.
+        "ALTER TABLE mnesis.state_entries SET (autovacuum_vacuum_threshold = '0400')",
+        "ALTER TABLE mnesis.state_entries SET (autovacuum_analyze_threshold = '0xc9')",
+        // DDL rejects `-1`, which autovacuum reads as "use the server default".
+        "UPDATE pg_catalog.pg_class SET reloptions = pg_catalog.array_replace( \
+             reloptions, 'autovacuum_vacuum_threshold=200', 'autovacuum_vacuum_threshold=-1') \
+         WHERE oid = 'mnesis.state_entries'::pg_catalog.regclass",
     ];
-    let restore = "ALTER TABLE mnesis.state_entries RESET (autovacuum_enabled); \
+    // Every `SET` revalidates the stored options, so remove an injected value first.
+    let restore = "ALTER TABLE mnesis.state_entries \
+                       RESET (autovacuum_enabled, autovacuum_vacuum_threshold); \
                    ALTER TABLE mnesis.state_entries SET ( \
                        autovacuum_vacuum_scale_factor = 0.01, \
                        autovacuum_vacuum_threshold = 200, \
@@ -1087,6 +1098,31 @@ async fn assert_autovacuum_validation_boundaries(pool: &PgPool) {
         assert!(
             matches!(rejected, Err(PostgresError::Schema { .. })),
             "expected Schema rejection for `{mutation}`, got {rejected:?}"
+        );
+    }
+
+    // Every spelling PostgreSQL stores for an equivalent or stricter value opens.
+    for accepted_option in [
+        "autovacuum_enabled = t",
+        "autovacuum_enabled = y",
+        "autovacuum_vacuum_threshold = 100.0",
+        "autovacuum_vacuum_threshold = 1e2",
+        "autovacuum_vacuum_threshold = 0",
+        "autovacuum_vacuum_threshold = '0300'",
+        "autovacuum_vacuum_threshold = '0xc8'",
+        "autovacuum_analyze_threshold = '0310'",
+        "autovacuum_vacuum_scale_factor = 1e-2",
+    ] {
+        let applied = format!("ALTER TABLE mnesis.state_entries SET ({accepted_option})");
+        sqlx::raw_sql(AssertSqlSafe(applied))
+            .execute(pool)
+            .await
+            .unwrap();
+        let opened = PostgresStore::from_pool(pool.clone()).await;
+        sqlx::raw_sql(restore).execute(pool).await.unwrap();
+        assert!(
+            opened.is_ok(),
+            "expected `{accepted_option}` to open, got {opened:?}"
         );
     }
 
@@ -1120,6 +1156,29 @@ async fn migration_nine_rejects_applied_state_table_drift_before_running_step_ni
         "SELECT version, success, checksum FROM mnesis._sqlx_migrations ORDER BY version";
     let before: Vec<(i64, bool, Vec<u8>)> =
         sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+
+    // Step 9 cannot run on a view, so reaching it would report `Migration` instead.
+    sqlx::raw_sql(
+        "ALTER TABLE mnesis.state_entries RENAME TO saved_state_entries; \
+         CREATE VIEW mnesis.state_entries AS SELECT 1 AS table_id",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let replaced = PostgresStore::migrate(&pool).await;
+    let kept: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    assert!(
+        matches!(replaced, Err(PostgresError::Schema { .. })),
+        "a replaced state table must reject before step 9 runs, got {replaced:?}"
+    );
+    assert_eq!(kept, before);
+    sqlx::raw_sql(
+        "DROP VIEW mnesis.state_entries; \
+         ALTER TABLE mnesis.saved_state_entries RENAME TO state_entries",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 
     sqlx::query("ALTER TABLE mnesis.state_entries DROP CONSTRAINT state_entries_revision_check")
         .execute(&pool)

@@ -143,7 +143,9 @@ the rows that expire by `(expires_at, key)`, using range-scan tuning (`8 KiB`
 LZ4 blocks, Bloom filters disabled) and a compact `4 MiB` memtable / `2 × 2 MiB`
 L1 leveled base so leading-edge expiry and delete tombstones compact rapidly
 across sweeps. Each keyspace carries its own memtable, including in stores that
-never use a table.
+never use a table. This `state_expiry` tuning applies to newly created keyspaces.
+Existing databases reopen without migration and keep the options persisted when
+their keyspace was created.
 
 A batch checks its preconditions, writes rows and index entries, and advances the
 store-wide revision in one writer transaction under the selected durability

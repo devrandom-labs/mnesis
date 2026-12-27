@@ -10,6 +10,8 @@
 
 use bytes::Bytes;
 use core::num::{NonZeroU32, NonZeroU64};
+use fjall::config::{BlockSizePolicy, BloomConstructionPolicy, FilterPolicy, FilterPolicyEntry};
+use fjall::{KeyspaceCreateOptions, SingleWriterTxDatabase};
 use mnesis::Version;
 use mnesis_fjall::{AllIndex, Durability, FjallError, FjallStore, GlobalSeq};
 use mnesis_store::checkpoint::{
@@ -872,4 +874,124 @@ async fn sweep_expired_and_verify_survivors(store: FjallStore, db_path: &Path, t
         .unwrap();
     assert_eq!(survivors.entries.len(), 92);
     reopened.close().await.unwrap();
+}
+
+/// The `state_expiry` options written before the keyspace had its own tuning.
+fn legacy_expiry_options() -> KeyspaceCreateOptions {
+    KeyspaceCreateOptions::default()
+        .data_block_size_policy(BlockSizePolicy::all(4_096))
+        .filter_policy(FilterPolicy::all(FilterPolicyEntry::Bloom(
+            BloomConstructionPolicy::BitsPerKey(15.0),
+        )))
+        .expect_point_read_hits(true)
+}
+
+/// Open the closed database directly, flush `state_expiry` to an `SSTable` in its
+/// persisted format, and return its persisted block and filter policies.
+fn flush_and_inspect_expiry(db_path: &Path) -> (BlockSizePolicy, FilterPolicy) {
+    let db = SingleWriterTxDatabase::builder(db_path).open().unwrap();
+    assert!(db.keyspace_exists("state_expiry"));
+    let expiry = db
+        .keyspace("state_expiry", KeyspaceCreateOptions::default)
+        .unwrap();
+    expiry.inner().rotate_memtable_and_wait().unwrap();
+    assert!(expiry.inner().table_count() >= 1);
+    let config = &expiry.inner().config;
+    (
+        config.data_block_size_policy.clone(),
+        config.filter_policy.clone(),
+    )
+}
+
+async fn expired_values(store: &FjallStore, table: &StreamKey, now: u64) -> Vec<Bytes> {
+    store
+        .scan_expired_entries(table, ExpiryTick::from_raw(now), None, ScanLimit::MAX)
+        .await
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.value)
+        .collect()
+}
+
+async fn legacy_expiry_round_trip(mode: AllIndex) {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("db");
+    let table = sk(b"legacy-ttl");
+    {
+        let db = SingleWriterTxDatabase::builder(&db_path).open().unwrap();
+        db.keyspace("state_expiry", legacy_expiry_options).unwrap();
+    }
+    let open = || {
+        FjallStore::builder(&db_path)
+            .all_index(mode)
+            .open()
+            .unwrap()
+    };
+    let legacy = (
+        legacy_expiry_options().data_block_size_policy,
+        legacy_expiry_options().filter_policy,
+    );
+
+    let store = open();
+    for (key, value, tick) in [
+        (b"old-a".as_slice(), b"a".as_slice(), 10),
+        (b"old-b", b"b", 20),
+        (b"old-live", b"live", 500),
+    ] {
+        store
+            .commit_table_batch(&table, &put_batch(&tk(key), value, Some(tick)))
+            .await
+            .unwrap();
+    }
+    store.close().await.unwrap();
+    assert_eq!(flush_and_inspect_expiry(&db_path), legacy);
+
+    // Sweep rows held in legacy-format tables, then write new expiring rows.
+    let reopened = open();
+    assert_eq!(expired_values(&reopened, &table, 100).await, ["a", "b"]);
+    let mut sweep = TableBatch::builder();
+    sweep.delete(tk(b"old-a")).delete(tk(b"old-b"));
+    reopened
+        .commit_table_batch(&table, &sweep.build().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        expired_values(&reopened, &table, 100).await,
+        Vec::<Bytes>::new()
+    );
+    reopened
+        .commit_table_batch(&table, &put_batch(&tk(b"new-c"), b"c", Some(30)))
+        .await
+        .unwrap();
+    reopened.close().await.unwrap();
+    assert_eq!(flush_and_inspect_expiry(&db_path), legacy);
+
+    let verified = open();
+    assert_eq!(expired_values(&verified, &table, 100).await, ["c"]);
+    assert_eq!(expired_values(&verified, &table, 600).await, ["c", "live"]);
+    verified.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_state_expiry_keyspace_reopens_sweeps_and_keeps_its_persisted_options() {
+    for mode in [AllIndex::Denormalized, AllIndex::Disabled] {
+        legacy_expiry_round_trip(mode).await;
+    }
+}
+
+#[tokio::test]
+async fn new_state_expiry_keyspace_persists_range_scan_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("db");
+    let store = FjallStore::builder(&db_path).open().unwrap();
+    store
+        .commit_table_batch(&sk(b"fresh"), &put_batch(&tk(b"k"), b"v", Some(1)))
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    assert_eq!(
+        flush_and_inspect_expiry(&db_path),
+        (BlockSizePolicy::all(8_192), FilterPolicy::disabled())
+    );
 }

@@ -118,9 +118,10 @@ impl PostgresStore {
     /// validates the installed schema without requiring DDL permissions.
     ///
     /// # Errors
-    /// Earlier migration steps can commit before a later step fails. Schema 7
-    /// is validated before its commit. On [`PostgresError::CommitUnknown`] or
-    /// cancellation, check the installed schema and migration records before retrying.
+    /// Earlier migration steps can commit before a later step fails. Transactional
+    /// upgrade steps (schemas 7 through 9) are validated before their shared commit.
+    /// On [`PostgresError::CommitUnknown`] or cancellation, check the installed
+    /// schema and migration records before retrying.
     pub async fn migrate(pool: &PgPool) -> Result<(), PostgresError> {
         schema::migrate(pool).await
     }
