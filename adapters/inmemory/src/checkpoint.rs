@@ -52,6 +52,21 @@ where
         id: &impl Id,
         write: CheckpointWrite<'_, S, P>,
     ) -> Result<NonZeroU64, CheckpointRejection> {
+        self.replace_with(id, write, async { Ok(()) }).await
+    }
+
+    /// Like [`replace`](Self::replace), with a `companion` commit that must
+    /// succeed for the record to change.
+    ///
+    /// `companion` is polled only after the write is validated, while the write
+    /// lock is held, and nothing after it can fail. It must apply its own change
+    /// as its last action, so dropping this future never splits the two.
+    pub(crate) async fn replace_with<E: From<CheckpointRejection>>(
+        &self,
+        id: &impl Id,
+        write: CheckpointWrite<'_, S, P>,
+        companion: impl Future<Output = Result<(), E>> + Send,
+    ) -> Result<NonZeroU64, E> {
         // Clone before locking. An application Clone panic cannot replace an
         // existing checkpoint or occur after successful revision validation.
         let state = write.state.clone();
@@ -61,6 +76,7 @@ where
             .get(key)
             .map(|record| (record.revision, record.schema_version, record.position));
         let revision = write.next_revision(current)?;
+        companion.await?;
         records.insert(
             key.to_vec(),
             Record {

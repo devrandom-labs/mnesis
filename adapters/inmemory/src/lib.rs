@@ -4,7 +4,9 @@
 //! [`RawEventStore`], [`WakeSource`] (via [`mnesis_wake::StreamNotifiers`]),
 //! `StreamLister`/`AtomicAppend` behind the `export`/`import` features, and
 //! `SnapshotStore`/`CheckpointStore` over byte state for both [`Version`] and
-//! [`InMemoryAllPos`] positions. [`InMemorySnapshotStore`] and
+//! [`InMemoryAllPos`] positions, plus `StateTableStore`, `AllWatermarkStore`,
+//! and `AtomicProjectionStore`.
+//! [`InMemorySnapshotStore`] and
 //! [`InMemoryCheckpointStore`] provide the same two contracts standalone, for
 //! any state and position type. Together they are the reference in-process
 //! adapter: business-logic tests, examples, and the white-box tests of
@@ -36,6 +38,7 @@ mod export;
 mod inbox;
 mod snapshot;
 mod state;
+mod table;
 
 pub use checkpoint::InMemoryCheckpointStore;
 #[cfg(feature = "export")]
@@ -197,6 +200,10 @@ impl Default for Inner {
 /// are separate namespaces: one id can hold a record in each, and a write to
 /// one never touches another. They are locked independently of the event log.
 ///
+/// State tables have their own lock and share one revision counter. A row's key
+/// and value may total at most `MAX_TABLE_SCAN_BYTES` (16 MiB). An atomic
+/// checkpoint commit locks its checkpoint namespace first, then the tables.
+///
 /// # Limitations vs real adapters
 ///
 /// `InMemoryStore` is useful for testing business logic but cannot
@@ -219,6 +226,7 @@ pub struct InMemoryStore {
     all_snapshots: InMemorySnapshotStore<Vec<u8>, InMemoryAllPos>,
     version_checkpoints: InMemoryCheckpointStore<Vec<u8>, Version>,
     all_checkpoints: InMemoryCheckpointStore<Vec<u8>, InMemoryAllPos>,
+    tables: Mutex<table::Tables>,
 }
 
 impl InMemoryStore {
@@ -239,6 +247,7 @@ impl InMemoryStore {
             all_snapshots: InMemorySnapshotStore::new(),
             version_checkpoints: InMemoryCheckpointStore::new(),
             all_checkpoints: InMemoryCheckpointStore::new(),
+            tables: Mutex::new(table::Tables::default()),
         }
     }
 

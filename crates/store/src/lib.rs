@@ -51,6 +51,9 @@
 //! - [`checkpoint`] — conditional projection writes with monotonically
 //!   increasing revisions and ordered positions. State and position are
 //!   replaced together; stale writers cannot overwrite a newer checkpoint.
+//! - [`table`] — [`StateTableStore`]: revisioned operational rows with optional
+//!   expiry, beside the event log, plus [`AtomicProjectionStore`] to commit a
+//!   checkpoint and its tables together.
 //! - [`upcasting`] — schema evolution via plain functions passed to [`EventStore::load_with`] and
 //!   [`EventMorsel`] zero-copy-when-possible data unit.
 //! - [`snapshot`] (feature-gated) — decorator that wraps a repository to
@@ -123,6 +126,7 @@ pub mod stream_id;
 pub mod subscription;
 #[cfg(feature = "subscription")]
 pub(crate) mod subscription_cursor;
+pub mod table;
 #[cfg(all(test, feature = "subscription"))]
 pub(crate) mod test_support;
 pub mod upcasting;
@@ -184,7 +188,7 @@ pub use state::{
     PersistTrigger, SnapshotStore,
 };
 pub use step::Step;
-pub use store::{AllPosition, RawEventStore, Store};
+pub use store::{AllPosition, AllWatermarkStore, RawEventStore, Store};
 pub use stream::EventStream;
 pub use stream_id::StreamKey;
 // Re-export the `Stream` trait from `futures-core` (the small, near-frozen
@@ -194,6 +198,14 @@ pub use stream_id::StreamKey;
 pub use futures_core::Stream;
 #[cfg(feature = "subscription")]
 pub use subscription::Subscription;
+pub use table::{
+    AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, ExpectedEntry, ExpiredCursor,
+    ExpiredPage, ExpiryTick, KeyCondition, MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS,
+    MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ScanLimit,
+    ScanLimitError, ScopedTableBatch, StateTableStore, TableBatch, TableBatchBuildError,
+    TableBatchBuilder, TableEntry, TableError, TableIdError, TableKey, TableKeyError,
+    TableMutation, TablePage, TableRange, TableRangeError, TableRejection, validate_table_id,
+};
 pub use upcasting::{EventMorsel, TransformError};
 pub use value::{EventType, Metadata, Payload, SchemaVersion, ValueError};
 #[cfg(feature = "subscription")]

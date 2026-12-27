@@ -1,4 +1,5 @@
 use alloc::sync::Arc;
+use core::future::Future;
 
 use mnesis::{ErrorId, Version};
 
@@ -358,6 +359,112 @@ impl<S: RawEventStore> RawEventStore for Store<S> {
         from: Option<Self::AllPosition>,
     ) -> Result<Self::AllStream, Self::Error> {
         self.raw().read_all(from).await
+    }
+}
+
+/// A shared reference to a backend is itself a backend.
+impl<S: RawEventStore> RawEventStore for &S {
+    type Error = S::Error;
+    type Stream = S::Stream;
+    type AllPosition = S::AllPosition;
+    type AllStream = S::AllStream;
+
+    fn append(
+        &self,
+        id: &StreamKey,
+        expected_version: Option<Version>,
+        envelopes: PendingBatch<'_>,
+    ) -> impl Future<Output = Result<Self::AllPosition, AppendError<Self::Error>>> + Send {
+        S::append(self, id, expected_version, envelopes)
+    }
+
+    fn read_stream(
+        &self,
+        id: &StreamKey,
+        from: Version,
+    ) -> impl Future<Output = Result<Self::Stream, Self::Error>> + Send {
+        S::read_stream(self, id, from)
+    }
+
+    fn read_all(
+        &self,
+        from: Option<Self::AllPosition>,
+    ) -> impl Future<Output = Result<Self::AllStream, Self::Error>> + Send {
+        S::read_all(self, from)
+    }
+}
+
+/// An `Arc` of a backend is itself a backend.
+impl<S: RawEventStore + ?Sized> RawEventStore for Arc<S> {
+    type Error = S::Error;
+    type Stream = S::Stream;
+    type AllPosition = S::AllPosition;
+    type AllStream = S::AllStream;
+
+    fn append(
+        &self,
+        id: &StreamKey,
+        expected_version: Option<Version>,
+        envelopes: PendingBatch<'_>,
+    ) -> impl Future<Output = Result<Self::AllPosition, AppendError<Self::Error>>> + Send {
+        S::append(self, id, expected_version, envelopes)
+    }
+
+    fn read_stream(
+        &self,
+        id: &StreamKey,
+        from: Version,
+    ) -> impl Future<Output = Result<Self::Stream, Self::Error>> + Send {
+        S::read_stream(self, id, from)
+    }
+
+    fn read_all(
+        &self,
+        from: Option<Self::AllPosition>,
+    ) -> impl Future<Output = Result<Self::AllStream, Self::Error>> + Send {
+        S::read_all(self, from)
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AllWatermarkStore — readable `$all` head for read-your-own-writes
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Reports how far an `$all` consumer must read to see every earlier append.
+///
+/// Every append that completed before the call has a position at or below the
+/// returned head, and once the call returns no event can become visible at or
+/// below it. A consumer whose checkpoint has reached the head has therefore
+/// seen all of those appends. An adapter whose appends can commit out of
+/// position order must wait for overlapping ones before answering.
+pub trait AllWatermarkStore: RawEventStore {
+    /// The highest settled position, or `None` when the log is empty.
+    fn await_readable_head(
+        &self,
+    ) -> impl Future<Output = Result<Option<Self::AllPosition>, Self::Error>> + Send;
+}
+
+impl<S: AllWatermarkStore> AllWatermarkStore for &S {
+    fn await_readable_head(
+        &self,
+    ) -> impl Future<Output = Result<Option<Self::AllPosition>, Self::Error>> + Send {
+        S::await_readable_head(self)
+    }
+}
+
+impl<S: AllWatermarkStore + ?Sized> AllWatermarkStore for Arc<S> {
+    fn await_readable_head(
+        &self,
+    ) -> impl Future<Output = Result<Option<Self::AllPosition>, Self::Error>> + Send {
+        S::await_readable_head(self)
+    }
+}
+
+impl<S: AllWatermarkStore> AllWatermarkStore for Store<S> {
+    fn await_readable_head(
+        &self,
+    ) -> impl Future<Output = Result<Option<Self::AllPosition>, Self::Error>> + Send {
+        self.raw().await_readable_head()
     }
 }
 
