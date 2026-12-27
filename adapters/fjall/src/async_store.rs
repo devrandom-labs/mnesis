@@ -1,10 +1,16 @@
 use crate::blocking::{BlockingConfig, BlockingStream, Executor};
+use crate::partition::TableScope;
 use crate::scan::{GlobalScan, ScanCursor, StreamScan};
 use crate::store::Storage;
 use crate::{Durability, FjallError, FjallStoreBuilder, GlobalSeq};
 use futures::executor::block_on;
-use mnesis::Version;
+use mnesis::{Id, Version};
 use mnesis_store::error::AppendError;
+use mnesis_store::store::AllWatermarkStore;
+use mnesis_store::table::{
+    CommittedBatch, ExpiredCursor, ExpiredPage, ExpiryTick, ScanLimit, StateTableStore, TableBatch,
+    TableEntry, TableError, TableKey, TablePage, TableRange,
+};
 use mnesis_store::wake::WakeSource;
 use mnesis_store::{PendingBatch, RawEventStore, StreamKey};
 use mnesis_wake::{NotifyError, WakeReg};
@@ -152,6 +158,83 @@ impl WakeSource for FjallStore {
     }
     fn wake(&self, stream: &[u8]) {
         self.storage.wake(stream);
+    }
+}
+
+impl AllWatermarkStore for FjallStore {
+    async fn await_readable_head(&self) -> Result<Option<GlobalSeq>, FjallError> {
+        let slot = self.executor.reserve().await?;
+        let storage = Arc::clone(&self.storage);
+        slot.submit(move || block_on(storage.await_readable_head()))
+            .await?
+    }
+}
+
+impl StateTableStore for FjallStore {
+    type Error = FjallError;
+
+    async fn get_entry(
+        &self,
+        table: &impl Id,
+        key: &TableKey,
+    ) -> Result<Option<TableEntry>, TableError<FjallError>> {
+        let scope = TableScope::new(table)?;
+        let slot = self.executor.reserve().await.map_err(TableError::Store)?;
+        let storage = Arc::clone(&self.storage);
+        let owned_key = key.clone();
+        slot.submit(move || storage.get_entry(&scope, &owned_key))
+            .await
+            .flatten()
+            .map_err(TableError::Store)
+    }
+
+    async fn scan_entries(
+        &self,
+        table: &impl Id,
+        range: &TableRange,
+        limit: ScanLimit,
+    ) -> Result<TablePage, TableError<FjallError>> {
+        let scope = TableScope::new(table)?;
+        let slot = self.executor.reserve().await.map_err(TableError::Store)?;
+        let storage = Arc::clone(&self.storage);
+        let owned_range = range.clone();
+        slot.submit(move || storage.scan_entries(&scope, &owned_range, limit))
+            .await
+            .flatten()
+            .map_err(TableError::Store)
+    }
+
+    async fn scan_expired_entries(
+        &self,
+        table: &impl Id,
+        as_of: ExpiryTick,
+        after: Option<&ExpiredCursor>,
+        limit: ScanLimit,
+    ) -> Result<ExpiredPage, TableError<FjallError>> {
+        let scope = TableScope::new(table)?;
+        let slot = self.executor.reserve().await.map_err(TableError::Store)?;
+        let storage = Arc::clone(&self.storage);
+        let cursor = after.cloned();
+        slot.submit(move || storage.scan_expired_entries(&scope, as_of, cursor.as_ref(), limit))
+            .await
+            .flatten()
+            .map_err(TableError::Store)
+    }
+
+    async fn commit_table_batch(
+        &self,
+        table: &impl Id,
+        batch: &TableBatch,
+    ) -> Result<CommittedBatch, TableError<FjallError>> {
+        let scope = TableScope::new(table)?;
+        let slot = self.executor.reserve().await.map_err(TableError::Store)?;
+        let storage = Arc::clone(&self.storage);
+        let owned_batch = batch.clone();
+        let committed = slot
+            .submit(move || storage.commit_table_batch(&scope, &owned_batch))
+            .await
+            .map_err(TableError::Store)??;
+        Ok(committed)
     }
 }
 
@@ -320,6 +403,87 @@ mod checkpoints {
     }
     checkpoint_impl!(Version);
     checkpoint_impl!(GlobalSeq);
+}
+
+#[cfg(feature = "projection")]
+mod projections {
+    use super::{Arc, FjallError, FjallStore, GlobalSeq, Version};
+    use crate::checkpoint::Position;
+    use crate::table::validate_tables;
+    use mnesis::Id;
+    use mnesis_store::StreamKey;
+    use mnesis_store::checkpoint::CheckpointWrite;
+    use mnesis_store::table::{AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch};
+    use std::num::NonZeroU64;
+
+    type AtomicError = AtomicCheckpointError<FjallError>;
+
+    impl FjallStore {
+        async fn commit_projection<P: Position>(
+            &self,
+            id: &impl Id,
+            write: CheckpointWrite<'_, Vec<u8>, P>,
+            tables_to_clear: &[&StreamKey],
+            tables: &[ScopedTableBatch<'_>],
+        ) -> Result<NonZeroU64, AtomicError> {
+            crate::limits::validate_key(id.as_ref(), crate::MAX_KEY_LEN)
+                .map_err(AtomicCheckpointError::Store)?;
+            crate::limits::checkpoint_value_len(write.state.len())
+                .map_err(AtomicCheckpointError::Store)?;
+            validate_tables(write.mode, tables_to_clear, tables)?;
+            let slot = self
+                .executor
+                .reserve()
+                .await
+                .map_err(AtomicCheckpointError::Store)?;
+            let storage = Arc::clone(&self.storage);
+            let owned_id = id.clone();
+            let state = write.state.clone();
+            let CheckpointWrite {
+                expected,
+                schema_version,
+                position,
+                mode,
+                ..
+            } = write;
+            let cleared: Vec<_> = tables_to_clear.iter().copied().cloned().collect();
+            let batches: Vec<_> = tables
+                .iter()
+                .map(|scoped| (scoped.table.clone(), scoped.batch.clone()))
+                .collect();
+            slot.submit(move || {
+                let owned_write = CheckpointWrite {
+                    expected,
+                    schema_version,
+                    position,
+                    state: &state,
+                    mode,
+                };
+                storage.commit_projection(&owned_id, &owned_write, &cleared, &batches)
+            })
+            .await
+            .map_err(AtomicCheckpointError::Store)?
+        }
+    }
+
+    macro_rules! atomic_projection_impl {
+        ($position:ty) => {
+            impl AtomicProjectionStore<$position> for FjallStore {
+                async fn commit_checkpoint_with_tables(
+                    &self,
+                    checkpoint_id: &impl Id,
+                    checkpoint: CheckpointWrite<'_, Vec<u8>, $position>,
+                    tables_to_clear: &[&StreamKey],
+                    tables: &[ScopedTableBatch<'_>],
+                ) -> Result<NonZeroU64, AtomicError> {
+                    self.commit_projection(checkpoint_id, checkpoint, tables_to_clear, tables)
+                        .await
+                }
+            }
+        };
+    }
+    atomic_projection_impl!(Version);
+    atomic_projection_impl!(GlobalSeq);
 }
 
 #[cfg(feature = "export")]

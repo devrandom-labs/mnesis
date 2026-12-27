@@ -13,7 +13,7 @@
 #![allow(clippy::missing_panics_doc, reason = "tests")]
 
 use mnesis::Version;
-use mnesis_fjall::FjallStore;
+use mnesis_fjall::{FjallStore, GlobalSeq};
 use tempfile::TempDir;
 
 async fn open_fresh() -> (FjallStore, TempDir) {
@@ -22,6 +22,14 @@ async fn open_fresh() -> (FjallStore, TempDir) {
         .open()
         .expect("open fjall store");
     (store, dir)
+}
+
+async fn close_and_reopen(store: FjallStore, dir: TempDir) -> (FjallStore, TempDir) {
+    store.close().await.expect("close fjall worker and engine");
+    let reopened = FjallStore::builder(dir.path().join("db"))
+        .open()
+        .expect("reopen fjall store");
+    (reopened, dir)
 }
 
 mnesis_store_testing::conformance! {
@@ -40,13 +48,7 @@ mnesis_store_testing::conformance_snapshot! {
 
 mnesis_store_testing::conformance_lifecycle! {
     open: open_fresh,
-    reopen: |store: FjallStore, dir: TempDir| async move {
-        store.close().await.expect("close fjall worker and engine");
-        let reopened = FjallStore::builder(dir.path().join("db"))
-            .open()
-            .expect("reopen fjall store");
-        (reopened, dir)
-    },
+    reopen: close_and_reopen,
 }
 
 mnesis_store_testing::conformance_command_inbox! {
@@ -55,4 +57,37 @@ mnesis_store_testing::conformance_command_inbox! {
 
 mnesis_store_testing::conformance_policy_inbox! {
     factory: open_fresh,
+}
+
+mnesis_store_testing::conformance_state_table! {
+    factory: open_fresh,
+}
+
+mnesis_store_testing::conformance_all_watermark! {
+    factory: open_fresh,
+}
+
+mnesis_store_testing::conformance_state_table_lifecycle! {
+    open: open_fresh,
+    reopen: close_and_reopen,
+}
+
+#[cfg(feature = "projection")]
+mod atomic_projection_version {
+    use super::{Version, open_fresh};
+
+    mnesis_store_testing::conformance_atomic_projection! {
+        factory: open_fresh,
+        positions: (Version::new(1).unwrap(), Version::new(3).unwrap()),
+    }
+}
+
+#[cfg(feature = "projection")]
+mod atomic_projection_global_seq {
+    use super::{GlobalSeq, open_fresh};
+
+    mnesis_store_testing::conformance_atomic_projection! {
+        factory: open_fresh,
+        positions: (GlobalSeq::new(1).unwrap(), GlobalSeq::new(3).unwrap()),
+    }
 }

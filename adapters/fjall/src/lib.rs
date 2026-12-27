@@ -5,6 +5,9 @@
 //! [`mnesis_store::RawEventStore`] (byte-level `append` + `read_stream` +
 //! `read_all`), [`mnesis_store::WakeSource`](mnesis_store::wake::WakeSource)
 //! (the live wake the generic [`mnesis_store::Subscription`] loop parks on),
+//! [`mnesis_store::AllWatermarkStore`], [`mnesis_store::StateTableStore`],
+//! under the `projection` feature the checkpoint stores and
+//! [`mnesis_store::AtomicProjectionStore`],
 //! and — under the `snapshot` feature —
 //! [`mnesis_store::SnapshotStore<Vec<u8>, Version>`].
 //!
@@ -12,7 +15,9 @@
 //!
 //! - `streams` — `id_bytes → version counter`. Point-read optimized.
 //! - `events` — event rows. Scan-optimized, LZ4 compressed.
-//! - `global` — one key holding the store-wide [`GlobalSeq`] counter.
+//! - `global` — the store-wide [`GlobalSeq`] and state-table revision counters.
+//! - `state_entries` / `state_expiry` — [`mnesis_store::StateTableStore`] rows
+//!   and the expiry index over them.
 //! - `snapshots` (under `snapshot` feature) — `id_bytes → snapshot blob`.
 //!
 //! Every write goes through one atomic `fjall::write_tx`. `append`
@@ -78,6 +83,7 @@ mod scan;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 mod store;
+mod table;
 mod wire_key;
 
 pub use async_store::FjallStore;
