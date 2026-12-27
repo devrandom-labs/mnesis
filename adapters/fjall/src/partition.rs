@@ -2,6 +2,8 @@
 //! ([`KeyspaceConfig`] + the `*_defaults`) and, once opened, how their on-disk
 //! **layout** is read and written ([`Partitions`]).
 
+use std::sync::Arc;
+
 use fjall::config::{
     BlockSizePolicy, BloomConstructionPolicy, CompressionPolicy, FilterPolicy, FilterPolicyEntry,
 };
@@ -83,6 +85,25 @@ pub fn scan_defaults() -> KeyspaceCreateOptions {
 pub fn table_defaults() -> KeyspaceCreateOptions {
     point_read_defaults()
         .data_block_compression_policy(CompressionPolicy::all(CompressionType::Lz4))
+}
+
+/// Options for the `state_expiry` secondary index: range-scan only (`8 KiB`
+/// blocks, all-levels LZ4, and Bloom filters disabled because `state_expiry` is
+/// never point-read) plus a `4 MiB` memtable and compact leveled target
+/// (`l0_threshold = 2`, `2 MiB` `SSTables` = `4 MiB` L1 base instead of `256 MiB`)
+/// so leading-edge expiry and delete tombstones compact 64× earlier instead of
+/// accumulating across sequential `scan_expired_entries` sweeps.
+pub fn expiry_index_defaults() -> KeyspaceCreateOptions {
+    KeyspaceCreateOptions::default()
+        .data_block_size_policy(BlockSizePolicy::all(8_192))
+        .data_block_compression_policy(CompressionPolicy::all(CompressionType::Lz4))
+        .filter_policy(FilterPolicy::disabled())
+        .max_memtable_size(4 * 1_024 * 1_024)
+        .compaction_strategy(Arc::new(
+            fjall::compaction::Leveled::default()
+                .with_l0_threshold(2)
+                .with_table_target_size(2 * 1_024 * 1_024),
+        ))
 }
 
 /// Options for the projection-state partition: the point-read metadata tuning

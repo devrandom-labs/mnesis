@@ -9,12 +9,14 @@ use crate::error::PostgresError;
 use crate::schema;
 use crate::store::PostgresStore;
 
-/// Replace only the unsafe `off` mode; every stronger configured mode stays.
-/// `false` makes the change last for the session rather than one transaction.
-const ENSURE_SYNC_COMMIT_SQL: &str = "SELECT CASE \
-     WHEN pg_catalog.current_setting('synchronous_commit') OPERATOR(pg_catalog.=) 'off' \
-     THEN pg_catalog.set_config('synchronous_commit', 'on', false) \
-     END";
+/// Replace only the unsafe `off` commit mode and an unbounded (`0`)
+/// `idle_in_transaction_session_timeout`; every stronger or explicit non-zero
+/// configured setting stays. `false` makes changes last for the session.
+const ENSURE_SESSION_GUARDS_SQL: &str = "SELECT \
+     CASE WHEN pg_catalog.current_setting('synchronous_commit') OPERATOR(pg_catalog.=) 'off' \
+          THEN pg_catalog.set_config('synchronous_commit', 'on', false) END, \
+     CASE WHEN pg_catalog.current_setting('idle_in_transaction_session_timeout') OPERATOR(pg_catalog.=) '0' \
+          THEN pg_catalog.set_config('idle_in_transaction_session_timeout', '30s', false) END";
 
 const MIGRATION_CONNECTIONS: u32 = 1;
 const MIN_RUNTIME_CONNECTIONS: u32 = 2;
@@ -94,7 +96,7 @@ fn bounded_acquire_timeout(acquire_timeout: Duration) -> Duration {
     acquire_timeout.min(MAX_ACQUIRE_TIMEOUT)
 }
 
-/// Pool options that apply [`ENSURE_SYNC_COMMIT_SQL`] to every new session,
+/// Pool options that apply [`ENSURE_SESSION_GUARDS_SQL`] to every new session,
 /// including replacements for lost connections.
 fn durable_pool_options(max_connections: u32, acquire_timeout: Duration) -> PgPoolOptions {
     PgPoolOptions::new()
@@ -102,7 +104,7 @@ fn durable_pool_options(max_connections: u32, acquire_timeout: Duration) -> PgPo
         .acquire_timeout(bounded_acquire_timeout(acquire_timeout))
         .after_connect(|connection, _metadata| {
             Box::pin(async move {
-                sqlx::query(ENSURE_SYNC_COMMIT_SQL)
+                sqlx::query(ENSURE_SESSION_GUARDS_SQL)
                     .execute(connection)
                     .await?;
                 Ok(())
@@ -116,9 +118,10 @@ impl PostgresStore {
     /// validates the installed schema without requiring DDL permissions.
     ///
     /// # Errors
-    /// Earlier migration steps can commit before a later step fails. Schema 7
-    /// is validated before its commit. On [`PostgresError::CommitUnknown`] or
-    /// cancellation, check the installed schema and migration records before retrying.
+    /// Earlier migration steps can commit before a later step fails. Transactional
+    /// upgrade steps (schemas 7 through 9) are validated before their shared commit.
+    /// On [`PostgresError::CommitUnknown`] or cancellation, check the installed
+    /// schema and migration records before retrying.
     pub async fn migrate(pool: &PgPool) -> Result<(), PostgresError> {
         schema::migrate(pool).await
     }
@@ -127,7 +130,8 @@ impl PostgresStore {
     ///
     /// Like [`migrate`](Self::migrate), but opens its own connection to `url` and
     /// closes it before returning. A session `synchronous_commit` of `off` is
-    /// raised to `on`; every other mode is kept.
+    /// raised to `on`, and an unbounded (`0`) `idle_in_transaction_session_timeout`
+    /// is raised to `30s`; every other configured setting is kept.
     ///
     /// # Errors
     /// Returns connection errors and every error of [`migrate`](Self::migrate),
@@ -156,7 +160,9 @@ impl PostgresStore {
     /// validate the explicitly migrated schema.
     ///
     /// Every pooled session with `synchronous_commit` set to `off` is raised to
-    /// `on`; every other mode is kept. The store owns this pool: shut it down
+    /// `on`, and every session with an unbounded (`0`)
+    /// `idle_in_transaction_session_timeout` is raised to `30s`; explicit non-off
+    /// and non-zero settings are kept. The store owns this pool: shut it down
     /// with [`close`](Self::close).
     ///
     /// # Errors

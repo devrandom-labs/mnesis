@@ -139,8 +139,13 @@ replacement requires an explicit `Projection::rebuild`.
 `StateTableStore` keeps revisioned rows in two keyspaces that every open creates
 when missing, without a layout upgrade. `state_entries` holds the rows under
 `[u16 BE id length][table id][key]`, with all-levels LZ4. `state_expiry` orders
-the rows that expire by `(expires_at, key)`. Each keyspace carries its own
-memtable, including in stores that never use a table.
+the rows that expire by `(expires_at, key)`, using range-scan tuning (`8 KiB`
+LZ4 blocks, Bloom filters disabled) and a compact `4 MiB` memtable / `2 × 2 MiB`
+L1 leveled base so leading-edge expiry and delete tombstones compact rapidly
+across sweeps. Each keyspace carries its own memtable, including in stores that
+never use a table. This `state_expiry` tuning applies to newly created keyspaces.
+Existing databases reopen without migration and keep the options persisted when
+their keyspace was created.
 
 A batch checks its preconditions, writes rows and index entries, and advances the
 store-wide revision in one writer transaction under the selected durability

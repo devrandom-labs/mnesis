@@ -3,7 +3,8 @@ use crate::error::FjallError;
 #[cfg(feature = "projection")]
 use crate::partition::projection_defaults;
 use crate::partition::{
-    AllIndex, KeyspaceConfig, Partitions, point_read_defaults, scan_defaults, table_defaults,
+    AllIndex, KeyspaceConfig, Partitions, expiry_index_defaults, point_read_defaults,
+    scan_defaults, table_defaults,
 };
 use crate::store::Storage;
 use crate::{BlockingConfig, FjallStore};
@@ -180,7 +181,7 @@ impl<S: KeyspaceConfig, E: KeyspaceConfig> FjallStoreBuilder<S, E> {
 
         let global = db.keyspace("global", point_read_defaults)?;
         let state_entries = db.keyspace("state_entries", table_defaults)?;
-        let state_expiry = db.keyspace("state_expiry", point_read_defaults)?;
+        let state_expiry = db.keyspace("state_expiry", expiry_index_defaults)?;
 
         FjallStore::new(
             Storage {

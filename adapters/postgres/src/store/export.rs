@@ -40,10 +40,28 @@ enum Request {
     },
 }
 
+/// Raise the 30-second idle guard of an owned session for one transaction.
+///
+/// A zero reset value proves that the guard, not an operator, set the timeout:
+/// any server, database, role or URL setting is the reset value and stays.
+/// A lifetime above the server's range (`NULL`) disables the timeout; the
+/// session deadline still bounds the view.
+const COVER_LIFETIME_SQL: &str = "SELECT pg_catalog.set_config(name, \
+     CASE WHEN $1::pg_catalog.int4 IS NULL THEN '0' \
+          ELSE GREATEST(setting::pg_catalog.int4, $1)::pg_catalog.text END, true) \
+     FROM pg_catalog.pg_settings \
+     WHERE name OPERATOR(pg_catalog.=) 'idle_in_transaction_session_timeout' \
+     AND reset_val OPERATOR(pg_catalog.=) '0'";
+
+const NANOS_PER_MILLI: u128 = 1_000_000;
+
 #[derive(Clone, Copy)]
 struct Window {
     deadline: Instant,
     limits: Limits,
+    /// The lifetime to cover when the pool carries this adapter's idle guard,
+    /// which only a pool the store opened does.
+    guarded: Option<Duration>,
 }
 
 /// A finite read-only view; cursors borrow it and close waits for its owner.
@@ -112,7 +130,11 @@ impl ConsistentExporter for PostgresStore {
         let (requests, receive) = mpsc::channel(1);
         let (stop, canceled) = oneshot::channel();
         let (ready, started) = oneshot::channel();
-        let window = Window { deadline, limits };
+        let window = Window {
+            deadline,
+            limits,
+            guarded: self.inner.owns_pool.then_some(lifetime),
+        };
         let closed = self.pool().close_event();
         let stopped = async move {
             tokio::select! {
@@ -148,7 +170,7 @@ async fn own(
 ) -> Result<(), PostgresError> {
     let result = tokio::select! {
         () = stopped => Ok(()),
-        completed = timeout_at(window.deadline, serve(&mut connection, requests, ready, window.limits)) => {
+        completed = timeout_at(window.deadline, serve(&mut connection, requests, ready, window)) => {
             match completed {
                 Ok(result) => result,
                 // Expiry is normal view termination. Requests report Expired;
@@ -161,11 +183,17 @@ async fn own(
     result.and(closed)
 }
 
+/// The lifetime in whole milliseconds, rounded up, or `None` above the server's
+/// largest timeout (`i32::MAX`).
+fn idle_timeout_millis(lifetime: Duration) -> Option<i32> {
+    i32::try_from(lifetime.as_nanos().div_ceil(NANOS_PER_MILLI)).ok()
+}
+
 async fn serve(
     connection: &mut PgConnection,
     mut requests: mpsc::Receiver<Request>,
     ready: Reply<()>,
-    limits: Limits,
+    window: Window,
 ) -> Result<(), PostgresError> {
     let opened = async {
         let mut tx = connection
@@ -181,6 +209,12 @@ async fn serve(
         .bind(1000_i64)
         .fetch_one(&mut *tx)
         .await?;
+        if let Some(lifetime) = window.guarded {
+            sqlx::query(COVER_LIFETIME_SQL)
+                .bind(idle_timeout_millis(lifetime))
+                .execute(&mut *tx)
+                .await?;
+        }
         let captured: String = sqlx::query_scalar("SELECT pg_catalog.pg_current_snapshot()::text")
             .fetch_one(&mut *tx)
             .await?;
@@ -204,7 +238,7 @@ async fn serve(
                 drop(reply.send(read_key(&mut tx, &id).await));
             }
             Request::List { after, reply } => {
-                drop(reply.send(listing::page(&mut *tx, after, &captured, limits).await));
+                drop(reply.send(listing::page(&mut *tx, after, &captured, window.limits).await));
             }
             Request::Events { key, from, reply } => {
                 let mut query = stream_query(
@@ -212,7 +246,7 @@ async fn serve(
                     &from.as_u64().to_string(),
                     &u64::MAX.to_string(),
                     None,
-                    limits,
+                    window.limits,
                 );
                 let result = query
                     .build_query_as::<PageRow<EventRow>>()

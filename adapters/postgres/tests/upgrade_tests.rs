@@ -22,8 +22,8 @@ use mnesis_store::table::{
     ExpiryTick, ScanLimit, StateTableStore, TableBatch, TableKey, TableRange,
 };
 use mnesis_store::{PendingBatch, RawEventStore, StreamKey};
-use sqlx::PgPool;
 use sqlx::migrate::{MigrateError, Migrator};
+use sqlx::{AssertSqlSafe, PgPool};
 #[cfg(feature = "projection")]
 use std::num::NonZeroU32;
 use std::num::NonZeroU64;
@@ -144,7 +144,7 @@ async fn migration_seven_retries_on_populated_schema_six_without_changing_receip
         .iter()
         .map(|row| (row.0, row.1))
         .collect();
-    assert_eq!(upgraded, [(7, true), (8, true)]);
+    assert_eq!(upgraded, [(7, true), (8, true), (9, true)]);
     let foreign: String =
         sqlx::query_scalar("SELECT foreign_value FROM mnesis.saved_policy_collision")
             .fetch_one(&pool)
@@ -290,7 +290,7 @@ async fn migration_seven_rolls_back_failed_final_validation_and_keeps_step_six()
 
 #[tokio::test]
 async fn policy_validation_keeps_ordinary_indexes_and_rejects_extra_uniqueness() {
-    let Some(pool) = previous(8).await else {
+    let Some(pool) = previous(9).await else {
         return;
     };
     sqlx::query("CREATE UNIQUE INDEX policy_value_uq ON mnesis.inbox_policies (value)")
@@ -888,7 +888,11 @@ async fn migration_eight_upgrades_populated_schema_seven_and_retries_after_colli
     let after: Vec<(i64, bool, Vec<u8>)> =
         sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
     assert_eq!(&after[..applied.len()], applied.as_slice());
-    assert_eq!(after.last().map(|row| (row.0, row.1)), Some((8, true)));
+    let upgraded: Vec<(i64, bool)> = after[applied.len()..]
+        .iter()
+        .map(|row| (row.0, row.1))
+        .collect();
+    assert_eq!(upgraded, [(8, true), (9, true)]);
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT foreign_value FROM mnesis.saved_state_collision")
             .fetch_one(&pool)
@@ -1015,4 +1019,196 @@ async fn migration_eight_rejects_applied_policy_drift_before_running_step_eight(
     .unwrap();
     PostgresStore::migrate(&pool).await.unwrap();
     assert_state_table_upgrade(pool, &id, cmd_key, (&txid, sequence)).await;
+}
+
+#[tokio::test]
+async fn migration_nine_upgrades_populated_schema_eight_and_rejects_autovacuum_weakening() {
+    let Some(pool) = previous(8).await else {
+        return;
+    };
+    let table_id = StreamKey::from_bytes("schema-eight-table");
+    let number: i64 =
+        sqlx::query_scalar("INSERT INTO mnesis.keys (value) VALUES ($1) RETURNING number")
+            .bind(table_id.as_bytes())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO mnesis.state_entries (table_id, entry_key, revision, expires_at, value) \
+         VALUES ($1, 'legacy-row'::bytea, nextval('mnesis.state_revision_seq'), 99, 'legacy-val'::bytea)",
+    )
+    .bind(number)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Schema 8 lacks migration 9 and autovacuum options: runtime open fails closed.
+    assert!(matches!(
+        PostgresStore::from_pool(pool.clone()).await,
+        Err(PostgresError::Schema { .. })
+    ));
+
+    PostgresStore::migrate(&pool).await.unwrap();
+    let store = PostgresStore::from_pool(pool.clone()).await.unwrap();
+    let loaded = store
+        .get_entry(&table_id, &TableKey::try_from_slice(b"legacy-row").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.revision, NonZeroU64::MIN);
+    assert_eq!(loaded.expires_at, Some(ExpiryTick::from_raw(99)));
+    assert_eq!(loaded.value.as_ref(), b"legacy-val");
+    drop(store);
+
+    assert_autovacuum_validation_boundaries(&pool).await;
+}
+
+async fn assert_autovacuum_validation_boundaries(pool: &PgPool) {
+    let invalid_mutations = [
+        "ALTER TABLE mnesis.state_entries RESET (autovacuum_vacuum_scale_factor)",
+        "ALTER TABLE mnesis.state_entries SET (autovacuum_vacuum_scale_factor = 0.2)",
+        "ALTER TABLE mnesis.state_entries SET (autovacuum_vacuum_threshold = 500)",
+        "ALTER TABLE mnesis.state_entries SET (autovacuum_analyze_scale_factor = 0.1)",
+        "ALTER TABLE mnesis.state_entries SET (autovacuum_analyze_threshold = 500)",
+        "ALTER TABLE mnesis.state_entries SET (autovacuum_enabled = false)",
+        "ALTER TABLE mnesis.state_entries SET (autovacuum_enabled = f)",
+        "ALTER TABLE mnesis.state_entries SET (autovacuum_vacuum_threshold = 5e2)",
+        // Octal 256 and the first integer above the bound.
+        "ALTER TABLE mnesis.state_entries SET (autovacuum_vacuum_threshold = '0400')",
+        "ALTER TABLE mnesis.state_entries SET (autovacuum_analyze_threshold = '0xc9')",
+        // DDL rejects `-1`, which autovacuum reads as "use the server default".
+        "UPDATE pg_catalog.pg_class SET reloptions = pg_catalog.array_replace( \
+             reloptions, 'autovacuum_vacuum_threshold=200', 'autovacuum_vacuum_threshold=-1') \
+         WHERE oid = 'mnesis.state_entries'::pg_catalog.regclass",
+    ];
+    // Every `SET` revalidates the stored options, so remove an injected value first.
+    let restore = "ALTER TABLE mnesis.state_entries \
+                       RESET (autovacuum_enabled, autovacuum_vacuum_threshold); \
+                   ALTER TABLE mnesis.state_entries SET ( \
+                       autovacuum_vacuum_scale_factor = 0.01, \
+                       autovacuum_vacuum_threshold = 200, \
+                       autovacuum_analyze_scale_factor = 0.02, \
+                       autovacuum_analyze_threshold = 200 \
+                   )";
+
+    for mutation in invalid_mutations {
+        sqlx::raw_sql(mutation).execute(pool).await.unwrap();
+        let rejected = PostgresStore::from_pool(pool.clone()).await;
+        sqlx::raw_sql(restore).execute(pool).await.unwrap();
+        assert!(
+            matches!(rejected, Err(PostgresError::Schema { .. })),
+            "expected Schema rejection for `{mutation}`, got {rejected:?}"
+        );
+    }
+
+    // Every spelling PostgreSQL stores for an equivalent or stricter value opens.
+    for accepted_option in [
+        "autovacuum_enabled = t",
+        "autovacuum_enabled = y",
+        "autovacuum_vacuum_threshold = 100.0",
+        "autovacuum_vacuum_threshold = 1e2",
+        "autovacuum_vacuum_threshold = 0",
+        "autovacuum_vacuum_threshold = '0300'",
+        "autovacuum_vacuum_threshold = '0xc8'",
+        "autovacuum_analyze_threshold = '0310'",
+        "autovacuum_vacuum_scale_factor = 1e-2",
+    ] {
+        let applied = format!("ALTER TABLE mnesis.state_entries SET ({accepted_option})");
+        sqlx::raw_sql(AssertSqlSafe(applied))
+            .execute(pool)
+            .await
+            .unwrap();
+        let opened = PostgresStore::from_pool(pool.clone()).await;
+        sqlx::raw_sql(restore).execute(pool).await.unwrap();
+        assert!(
+            opened.is_ok(),
+            "expected `{accepted_option}` to open, got {opened:?}"
+        );
+    }
+
+    // Stricter operator autovacuum tuning and extra operational reloptions remain accepted.
+    sqlx::raw_sql(
+        "ALTER TABLE mnesis.state_entries SET ( \
+             autovacuum_vacuum_scale_factor = 0.005, \
+             autovacuum_vacuum_threshold = 50, \
+             autovacuum_vacuum_cost_limit = 1000 \
+         )",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let stricter = PostgresStore::from_pool(pool.clone()).await;
+    sqlx::raw_sql("ALTER TABLE mnesis.state_entries RESET (autovacuum_vacuum_cost_limit)")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(restore).execute(pool).await.unwrap();
+    let accepted = stricter.expect("stricter autovacuum options must be accepted");
+    drop(accepted);
+}
+
+#[tokio::test]
+async fn migration_nine_rejects_applied_state_table_drift_before_running_step_nine() {
+    let Some(pool) = previous(8).await else {
+        return;
+    };
+    let checksums =
+        "SELECT version, success, checksum FROM mnesis._sqlx_migrations ORDER BY version";
+    let before: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+
+    // Step 9 cannot run on a view, so reaching it would report `Migration` instead.
+    sqlx::raw_sql(
+        "ALTER TABLE mnesis.state_entries RENAME TO saved_state_entries; \
+         CREATE VIEW mnesis.state_entries AS SELECT 1 AS table_id",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let replaced = PostgresStore::migrate(&pool).await;
+    let kept: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    assert!(
+        matches!(replaced, Err(PostgresError::Schema { .. })),
+        "a replaced state table must reject before step 9 runs, got {replaced:?}"
+    );
+    assert_eq!(kept, before);
+    sqlx::raw_sql(
+        "DROP VIEW mnesis.state_entries; \
+         ALTER TABLE mnesis.saved_state_entries RENAME TO state_entries",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query("ALTER TABLE mnesis.state_entries DROP CONSTRAINT state_entries_revision_check")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let failed = PostgresStore::migrate(&pool).await;
+    let after: Vec<(i64, bool, Vec<u8>)> =
+        sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    let reloptions: Option<Vec<String>> = sqlx::query_scalar(
+        "SELECT reloptions FROM pg_catalog.pg_class \
+         WHERE oid = pg_catalog.to_regclass('mnesis.state_entries')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        matches!(failed, Err(PostgresError::Schema { .. })),
+        "state_entries drift must reject before step 9 runs, got {failed:?}"
+    );
+    assert_eq!(after, before);
+    assert_eq!(reloptions, None);
+
+    sqlx::query(
+        "ALTER TABLE mnesis.state_entries \
+         ADD CONSTRAINT state_entries_revision_check CHECK (revision > 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    PostgresStore::migrate(&pool).await.unwrap();
+    drop(PostgresStore::from_pool(pool).await.unwrap());
 }
