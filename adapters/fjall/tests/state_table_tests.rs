@@ -824,6 +824,16 @@ async fn state_expiry_flushes_at_4mib_memtable_and_sweeps_cleanly_across_reopen(
             .commit_table_batch(&table, &batch.build().unwrap())
             .await
             .unwrap();
+        if batch_idx == 55 {
+            // 3,584 rows × ~536 B ≈ 1.92 MiB in `state_expiry`: above 1 MiB,
+            // strictly below the 4 MiB `expiry_index_defaults` memtable ceiling.
+            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            assert_eq!(
+                user_sstable_stats(&db_path.join("keyspaces")),
+                (0, 0),
+                "expected no flushed SSTable at ~1.9 MiB before reaching 4 MiB memtable"
+            );
+        }
     }
 
     let (flushed_files, flushed_bytes) =
@@ -993,5 +1003,25 @@ async fn new_state_expiry_keyspace_persists_range_scan_options() {
     assert_eq!(
         flush_and_inspect_expiry(&db_path),
         (BlockSizePolicy::all(8_192), FilterPolicy::disabled())
+    );
+    let db = SingleWriterTxDatabase::builder(&db_path).open().unwrap();
+    let expiry = db
+        .keyspace("state_expiry", KeyspaceCreateOptions::default)
+        .unwrap();
+    let strategy = &expiry.inner().config.compaction_strategy;
+    assert_eq!(strategy.get_name(), "LeveledCompaction");
+    let kv: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = strategy
+        .get_config()
+        .into_iter()
+        .map(|(k, v)| (k.to_vec(), v.to_vec()))
+        .collect();
+    assert_eq!(
+        kv.get(b"leveled_l0_threshold".as_slice())
+            .map(Vec::as_slice),
+        Some([2_u8].as_slice())
+    );
+    assert_eq!(
+        kv.get(b"leveled_target_size".as_slice()).map(Vec::as_slice),
+        Some((2_u64 * 1_024 * 1_024).to_le_bytes().as_slice())
     );
 }
