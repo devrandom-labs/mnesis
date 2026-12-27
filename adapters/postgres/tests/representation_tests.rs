@@ -26,7 +26,7 @@ async fn fixture() -> Option<(PostgresStore, PgPool)> {
         .unwrap();
     PostgresStore::migrate(&pool).await.unwrap();
     let store = PostgresStore::from_pool(pool.clone()).await.unwrap();
-    sqlx::query("TRUNCATE mnesis.events, mnesis.snapshots, mnesis.checkpoints, mnesis.commands, mnesis.authorities, mnesis.inbox_policies, mnesis.keys RESTART IDENTITY")
+    sqlx::query("TRUNCATE mnesis.state_entries, mnesis.events, mnesis.snapshots, mnesis.checkpoints, mnesis.commands, mnesis.authorities, mnesis.inbox_policies, mnesis.keys RESTART IDENTITY")
         .execute(&pool)
         .await
         .unwrap();

@@ -17,6 +17,7 @@ static MIGRATIONS: LazyLock<Migrator> = LazyLock::new(|| {
 });
 const SHAPE: &str = include_str!("schema.sql");
 const POLICY_PREDECESSOR: i64 = 6;
+const POLICY_VERSION: i64 = 7;
 
 /// Run explicit, checked-in migrations with a scoped administrative connection.
 pub async fn migrate(pool: &PgPool) -> Result<(), PostgresError> {
@@ -37,8 +38,9 @@ pub async fn migrate(pool: &PgPool) -> Result<(), PostgresError> {
         .map_err(PostgresError::Sqlx)?;
     catalog_path(&mut upgrade).await?;
     validate_predecessor(&mut upgrade).await?;
+    validate_applied_policy(&mut upgrade).await?;
     history::load(&mut upgrade).await?;
-    // SQLx applies migration 7 and records its checksum within this transaction.
+    // SQLx applies later migrations and records their checksums within this transaction.
     MIGRATIONS
         .run_direct(None, &mut *upgrade, false)
         .await
@@ -155,12 +157,26 @@ async fn validate_predecessor(connection: &mut PgConnection) -> Result<(), Postg
     Ok(())
 }
 
-async fn validate_current(connection: &mut PgConnection) -> Result<History, PostgresError> {
-    catalog_path(connection).await?;
-    validate_migrations(connection).await?;
-    validate_predecessor(connection).await?;
+/// Reject drift in an already installed policy table before a later migration.
+/// The preceding migration run always leaves the metadata table in place.
+async fn validate_applied_policy(connection: &mut PgConnection) -> Result<(), PostgresError> {
+    let applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM mnesis._sqlx_migrations \
+         WHERE version OPERATOR(pg_catalog.=) $1 AND success)",
+    )
+    .bind(POLICY_VERSION)
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(PostgresError::Sqlx)?;
+    if applied {
+        validate_policy(connection).await?;
+    }
+    Ok(())
+}
+
+async fn validate_policy(connection: &mut PgConnection) -> Result<(), PostgresError> {
     let policies: bool = sqlx::query_scalar(include_str!("policy.sql"))
-        .fetch_one(&mut *connection)
+        .fetch_one(connection)
         .await
         .map_err(PostgresError::Sqlx)?;
     if !policies {
@@ -168,6 +184,28 @@ async fn validate_current(connection: &mut PgConnection) -> Result<History, Post
             "inbox policy storage differs from the required schema",
         ));
     }
+    Ok(())
+}
+
+async fn validate_state_tables(connection: &mut PgConnection) -> Result<(), PostgresError> {
+    let tables: bool = sqlx::query_scalar(include_str!("state_table.sql"))
+        .fetch_one(connection)
+        .await
+        .map_err(PostgresError::Sqlx)?;
+    if !tables {
+        return Err(incompatible(
+            "state table or revision sequence storage differs from the required schema",
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_current(connection: &mut PgConnection) -> Result<History, PostgresError> {
+    catalog_path(connection).await?;
+    validate_migrations(connection).await?;
+    validate_predecessor(connection).await?;
+    validate_policy(connection).await?;
+    validate_state_tables(connection).await?;
     history::load(connection).await
 }
 

@@ -71,6 +71,7 @@ GRANT USAGE ON SEQUENCE mnesis.keys_number_seq,
 
 Snapshot writers additionally need `SELECT, INSERT, UPDATE` on
 `mnesis.snapshots`; projection writers need those rights on `mnesis.checkpoints`.
+[State table](#state-tables) users need the grants listed in that section.
 All runtime opens validate the installed schema, including these tables, without
 DDL. Runtime users need no event `UPDATE`, `DELETE`, `TRUNCATE`, schema creation,
 table ownership, superuser or history metadata write rights. Native TLS tests
@@ -421,6 +422,94 @@ COMMIT acknowledgement preserves `CommitUnknown` through the codec; a caller
 timeout can follow a successful commit and never proves rollback or safe retry.
 Reload the saved pair before continuing. Application command IDs, duplicate
 detection, and controller worker fencing remain outside this adapter.
+
+## State tables
+
+`PostgresStore` implements `StateTableStore`: revisioned key/value rows with
+optional expiry, stored beside the event log. The adapter never reads a clock and
+never removes expired rows; sweep them with `scan_expired_entries` and a batch
+of deletes. No feature flag is required.
+
+Migration 8 installs `mnesis.state_entries`, its partial expiry index and
+`mnesis.state_revision_seq`. Rows reference their table by its number in
+`mnesis.keys`, as events, snapshots and checkpoints do. A table's first put
+assigns that number. Reads, rejected batches, and clears or deletes on an
+unwritten table never add a key. Keys are kept after a table is emptied.
+
+Every put takes the next sequence value, so a
+revision is never reused, including after a delete. Rolled-back batches leave
+gaps. When the sequence is exhausted, puts return
+`TableRejection::RevisionOverflow` and deletes still work. Never restart the
+sequence: that would let an old revision precondition match a new row.
+
+Runtime roles that use state tables need these grants, alongside the
+runtime-open grants above:
+
+```sql
+GRANT SELECT, INSERT ON mnesis.keys TO mnesis_runtime;
+GRANT USAGE ON SEQUENCE mnesis.keys_number_seq TO mnesis_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON mnesis.state_entries TO mnesis_runtime;
+GRANT USAGE ON SEQUENCE mnesis.state_revision_seq TO mnesis_runtime;
+```
+
+The event runtime profile already includes the two `mnesis.keys` grants.
+Read-only users need only `SELECT` on `mnesis.keys` and `mnesis.state_entries`,
+and reads work in read-only transactions. Other runtime roles need no new
+grants; opening validates the installed shape from the catalog.
+
+### Limits
+
+`Limits::bytes` is the ceiling for one entry's key and value bytes, 16 MiB by
+default. A larger put returns `TableRejection::EntryTooLarge` before any database
+work. A stored entry above the ceiling returns `RowLimit` without transferring
+its value. Pages also stop before `MAX_TABLE_SCAN_BYTES`; the server applies that
+budget, so values outside the page are not transferred.
+
+Every table ID up to 4,096 bytes works with every row key up to 1,024 bytes,
+whatever their contents. The hash index on `mnesis.keys` stores no ID bytes, and
+the Btree indexes hold the 8-byte table number instead of the ID.
+
+### Locking
+
+Each batch takes transaction advisory locks before its first read. A batch
+touching up to 64 distinct keys locks those keys and shares its table with other
+such batches. A batch with more keys, or with a range delete, locks its whole
+table. All locks for a transaction are taken in one global order, and missing
+`mnesis.keys` rows are then created in byte order. Batches and atomic projection
+commits therefore cannot deadlock with each other. Hash collisions can make
+unrelated keys wait for each other; they never mix data. These locks protect only
+writers that use the adapter, so do not modify the table with other SQL while
+writers run.
+
+### Atomic projection commits
+
+With `projection`, `AtomicProjectionStore<PgAllPos>` commits a checkpoint and any
+number of table batches in one transaction. A rebuild can also clear tables;
+clears run before batch preconditions are checked. Writers need the checkpoint
+and state table grants. A rejected checkpoint, precondition or entry changes
+nothing. After `CommitUnknown`, cancellation or a timeout, reload the checkpoint
+and rows before continuing.
+
+### Upgrading to schema 8
+
+Stop old clients, verify a physical backup, then run `PostgresStore::migrate`
+with the migration role. Older binaries refuse schema 8. The migration first
+validates the installed predecessor, including the inbox policy table when
+migration 7 is already applied. It then commits the new objects and their
+migration record together. Logical event export does not include state tables;
+physical backup does.
+
+## Readable head
+
+`AllWatermarkStore::await_readable_head` returns the last global position that is
+safe to wait for. Every append completed before the call is at or below it, and no
+later commit can appear at or below it. An empty log returns `None`.
+
+The call waits for every transaction that already held a transaction ID when it
+started, including unrelated ones in other databases on the same server. It polls
+every 2 ms and holds no connection between polls. Bound it with a caller timeout;
+canceling it changes nothing. Use the activity query under
+[Diagnostics](#diagnostics) to find a transaction that is holding it back.
 
 ## Stream listing
 

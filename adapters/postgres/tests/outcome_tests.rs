@@ -744,7 +744,7 @@ async fn fixture() -> Option<(Proxy, PostgresStore, PgPool)> {
     sqlx::raw_sql("DROP TRIGGER IF EXISTS ssi_read ON mnesis.events; DROP TRIGGER IF EXISTS foreign_unique ON mnesis.events; DROP FUNCTION IF EXISTS mnesis.ssi_read(); DROP FUNCTION IF EXISTS mnesis.foreign_unique(); DROP SCHEMA IF EXISTS mnesis_foreign CASCADE")
         .execute(&control).await.unwrap();
     let setup = PostgresStore::from_pool(control.clone()).await.unwrap();
-    sqlx::query("TRUNCATE mnesis.inbox_policies, mnesis.commands, mnesis.authorities, mnesis.events, mnesis.snapshots, mnesis.checkpoints RESTART IDENTITY")
+    sqlx::query("TRUNCATE mnesis.state_entries, mnesis.inbox_policies, mnesis.commands, mnesis.authorities, mnesis.events, mnesis.snapshots, mnesis.checkpoints, mnesis.keys RESTART IDENTITY")
         .execute(&control)
         .await
         .unwrap();
