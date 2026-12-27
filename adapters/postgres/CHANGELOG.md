@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.4](https://github.com/devrandom-labs/mnesis/compare/mnesis-postgres-v0.8.3...mnesis-postgres-v0.8.4) - 2026-12-27
+
+### Added
+
+- *(storage)* bound idle write transactions, state_entries autovacuum, and state_expiry compaction ([#443](https://github.com/devrandom-labs/mnesis/pull/443))
+
 ## [0.8.3](https://github.com/devrandom-labs/mnesis/compare/mnesis-postgres-v0.8.2...mnesis-postgres-v0.8.3) - 2026-12-27
 
 ### Added
