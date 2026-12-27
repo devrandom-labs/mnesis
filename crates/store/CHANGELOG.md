@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.3](https://github.com/devrandom-labs/mnesis/compare/mnesis-store-v0.8.2...mnesis-store-v0.8.3) - 2026-12-27
+
+### Added
+
+- *(store,inmemory,store-testing)* add StateTableStore, AtomicProjectionStore, and AllWatermarkStore ([#440](https://github.com/devrandom-labs/mnesis/pull/440))
+
 ## [0.8.2](https://github.com/devrandom-labs/mnesis/compare/mnesis-store-v0.8.1...mnesis-store-v0.8.2) - 2026-12-26
 
 ### Added
