@@ -185,13 +185,17 @@ them with a weaker policy. Replication guarantees require a separate tested
 deployment profile.
 
 `PostgresStore::migrate_url`, `connect` and `connect_with` open their own sessions
-and raise `synchronous_commit` from `off` to `on` in each one, including
-replacement connections. They change no other mode: `local`, `remote_write` and
-`remote_apply` stay as configured. The change is limited to those sessions; server,
-database and role defaults are untouched. `fsync=off` and `full_page_writes=off`
-are server settings that a session cannot repair, so they still reject.
-`migrate`, `from_pool` and `from_pool_with_limits` use the caller's sessions as
-configured and reject `synchronous_commit=off`.
+and raise `synchronous_commit` from `off` to `on` and an unbounded (`0`)
+`idle_in_transaction_session_timeout` to `30s` in each one, including
+replacement connections. They change no other mode or explicit non-zero timeout:
+`local`, `remote_write` and `remote_apply` stay as configured, and any non-zero
+`idle_in_transaction_session_timeout` is preserved. Bounding idle write
+transactions prevents abandoned sessions from pinning `pg_snapshot_xmin` (blocking
+`await_readable_head`) or delaying `VACUUM`. The change is limited to those
+sessions; server, database and role defaults are untouched. `fsync=off` and
+`full_page_writes=off` are server settings that a session cannot repair, so they
+still reject. `migrate`, `from_pool` and `from_pool_with_limits` use the caller's
+sessions as configured and reject `synchronous_commit=off`.
 
 Every event, atomic import, snapshot and checkpoint write runs deferred
 constraints before checking its transaction's settings and issuing COMMIT. This
@@ -431,7 +435,13 @@ never removes expired rows; sweep them with `scan_expired_entries` and a batch
 of deletes. No feature flag is required.
 
 Migration 8 installs `mnesis.state_entries`, its partial expiry index and
-`mnesis.state_revision_seq`. Rows reference their table by its number in
+`mnesis.state_revision_seq`, and migration 9 configures aggressive per-table
+autovacuum thresholds (`autovacuum_vacuum_scale_factor = 0.01`,
+`autovacuum_vacuum_threshold = 200`, `autovacuum_analyze_scale_factor = 0.02`,
+`autovacuum_analyze_threshold = 200`) on `mnesis.state_entries` so high-churn
+TTL rows do not bloat scans over durable rows sharing the table. Runtime open
+verifies that autovacuum remains enabled and at least as aggressive as those
+bounds. Rows reference their table by its number in
 `mnesis.keys`, as events, snapshots and checkpoints do. A table's first put
 assigns that number. Reads, rejected batches, and clears or deletes on an
 unwritten table never add a key. Keys are kept after a table is emptied.

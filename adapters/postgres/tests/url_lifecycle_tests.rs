@@ -737,3 +737,112 @@ async fn concurrent_appends_and_reads_on_connect_with_linearize_and_close_cleanl
     assert_zero_other_backends(&observer).await;
     observer.close().await;
 }
+
+async fn install_idle_tx_timeout_probe(observer: &PgPool) {
+    sqlx::raw_sql(
+        "CREATE TABLE public.observed_idle_tx_timeout (timeout text NOT NULL); \
+         CREATE FUNCTION public.capture_idle_tx_timeout() RETURNS trigger \
+         LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             INSERT INTO public.observed_idle_tx_timeout (timeout) \
+             VALUES (pg_catalog.current_setting('idle_in_transaction_session_timeout')); \
+             RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER capture_idle_tx_timeout_trigger \
+         AFTER INSERT ON mnesis.events \
+         FOR EACH ROW EXECUTE FUNCTION public.capture_idle_tx_timeout();",
+    )
+    .execute(observer)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn server_zero_idle_in_transaction_timeout_is_upgraded_to_30s_while_nonzero_is_preserved() {
+    if !native_postgres_available() {
+        return;
+    }
+
+    // 1. Default server (`idle_in_transaction_session_timeout = 0`): upgraded to `30s` on owned sessions.
+    let zero_cluster = Cluster::start_with_flags("-c idle_in_transaction_session_timeout=0");
+    let zero_url = zero_cluster.socket_url();
+    let zero_observer = observer_pool(&zero_cluster).await;
+    let zero_default: String = sqlx::query_scalar("SHOW idle_in_transaction_session_timeout")
+        .fetch_one(&zero_observer)
+        .await
+        .unwrap();
+    assert_eq!(zero_default, "0");
+
+    PostgresStore::migrate_url(&zero_url).await.unwrap();
+    assert_zero_other_backends(&zero_observer).await;
+    install_idle_tx_timeout_probe(&zero_observer).await;
+
+    let connected = PostgresStore::connect(&zero_url).await.unwrap();
+    await_active_listener(&zero_observer).await;
+    let stream = StreamKey::from_bytes("idle-tx-guard");
+    let ev1 = make_event(Version::INITIAL, "Guarded", b"v1");
+    connected
+        .append(&stream, None, PendingBatch::of(&ev1))
+        .await
+        .unwrap();
+    connected.close().await.unwrap();
+    assert_zero_other_backends(&zero_observer).await;
+
+    let min_cfg = PostgresPoolConfig {
+        max_connections: PostgresPoolSize::MIN,
+        acquire_timeout: Duration::from_secs(10),
+    };
+    let reconnected = PostgresStore::connect_with(&zero_url, min_cfg, Limits::default())
+        .await
+        .unwrap();
+    await_active_listener(&zero_observer).await;
+    let ev2 = make_event(Version::new(2).unwrap(), "Guarded", b"v2");
+    reconnected
+        .append(&stream, Some(Version::INITIAL), PendingBatch::of(&ev2))
+        .await
+        .unwrap();
+    reconnected.close().await.unwrap();
+    assert_zero_other_backends(&zero_observer).await;
+
+    let upgraded_timeouts: Vec<String> =
+        sqlx::query_scalar("SELECT timeout FROM public.observed_idle_tx_timeout")
+            .fetch_all(&zero_observer)
+            .await
+            .unwrap();
+    assert_eq!(upgraded_timeouts, vec!["30s".to_owned(), "30s".to_owned()]);
+    zero_observer.close().await;
+
+    // 2. Explicit non-zero server setting (`7s` and `2min`): preserved verbatim, never overwritten to `30s`.
+    for explicit in ["7s", "2min"] {
+        let flag = format!("-c idle_in_transaction_session_timeout={explicit}");
+        let cluster = Cluster::start_with_flags(&flag);
+        let url = cluster.socket_url();
+        let observer = observer_pool(&cluster).await;
+
+        PostgresStore::migrate_url(&url).await.unwrap();
+        assert_zero_other_backends(&observer).await;
+        install_idle_tx_timeout_probe(&observer).await;
+
+        let store = PostgresStore::connect(&url).await.unwrap();
+        await_active_listener(&observer).await;
+        let ev = make_event(Version::INITIAL, "Explicit", b"kept");
+        store
+            .append(
+                &StreamKey::from_bytes("explicit-idle-tx"),
+                None,
+                PendingBatch::of(&ev),
+            )
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+        assert_zero_other_backends(&observer).await;
+
+        let recorded_timeouts: Vec<String> =
+            sqlx::query_scalar("SELECT timeout FROM public.observed_idle_tx_timeout")
+                .fetch_all(&observer)
+                .await
+                .unwrap();
+        assert_eq!(recorded_timeouts, vec![explicit.to_owned()]);
+        observer.close().await;
+    }
+}

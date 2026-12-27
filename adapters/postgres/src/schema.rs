@@ -18,6 +18,7 @@ static MIGRATIONS: LazyLock<Migrator> = LazyLock::new(|| {
 const SHAPE: &str = include_str!("schema.sql");
 const POLICY_PREDECESSOR: i64 = 6;
 const POLICY_VERSION: i64 = 7;
+const STATE_TABLES_VERSION: i64 = 8;
 
 /// Run explicit, checked-in migrations with a scoped administrative connection.
 pub async fn migrate(pool: &PgPool) -> Result<(), PostgresError> {
@@ -39,6 +40,7 @@ pub async fn migrate(pool: &PgPool) -> Result<(), PostgresError> {
     catalog_path(&mut upgrade).await?;
     validate_predecessor(&mut upgrade).await?;
     validate_applied_policy(&mut upgrade).await?;
+    validate_applied_state_tables(&mut upgrade).await?;
     history::load(&mut upgrade).await?;
     // SQLx applies later migrations and records their checksums within this transaction.
     MIGRATIONS
@@ -187,7 +189,23 @@ async fn validate_policy(connection: &mut PgConnection) -> Result<(), PostgresEr
     Ok(())
 }
 
-async fn validate_state_tables(connection: &mut PgConnection) -> Result<(), PostgresError> {
+/// Reject structural drift in an already installed state table before step 9.
+async fn validate_applied_state_tables(connection: &mut PgConnection) -> Result<(), PostgresError> {
+    let applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM mnesis._sqlx_migrations \
+         WHERE version OPERATOR(pg_catalog.=) $1 AND success)",
+    )
+    .bind(STATE_TABLES_VERSION)
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(PostgresError::Sqlx)?;
+    if applied {
+        validate_state_table_shape(connection).await?;
+    }
+    Ok(())
+}
+
+async fn validate_state_table_shape(connection: &mut PgConnection) -> Result<(), PostgresError> {
     let tables: bool = sqlx::query_scalar(include_str!("state_table.sql"))
         .fetch_one(connection)
         .await
@@ -195,6 +213,20 @@ async fn validate_state_tables(connection: &mut PgConnection) -> Result<(), Post
     if !tables {
         return Err(incompatible(
             "state table or revision sequence storage differs from the required schema",
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_state_tables(connection: &mut PgConnection) -> Result<(), PostgresError> {
+    validate_state_table_shape(connection).await?;
+    let autovacuum: bool = sqlx::query_scalar(include_str!("state_table_autovacuum.sql"))
+        .fetch_one(connection)
+        .await
+        .map_err(PostgresError::Sqlx)?;
+    if !autovacuum {
+        return Err(incompatible(
+            "state table autovacuum storage options differ from the required schema",
         ));
     }
     Ok(())

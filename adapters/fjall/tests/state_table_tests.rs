@@ -787,3 +787,89 @@ async fn state_entries_and_checkpoints_compress_l0_sstables_with_lz4() {
         "expected compressed checkpoint L0 SSTable in (0, {MAX_COMPRESSED_SSTABLE_BYTES}), got {proj_sst_bytes} across {proj_sst_files} files"
     );
 }
+
+#[tokio::test]
+async fn state_expiry_flushes_at_4mib_memtable_and_sweeps_cleanly_across_reopen() {
+    // Write 8,192 expiring rows with 512-byte incompressible keys and 1-byte values:
+    // ~4.4 MiB of keys in `state_expiry` (> 4 MiB `expiry_index_defaults` memtable,
+    // well below `state_entries`'s 64 MiB default memtable), forcing L0 flush &
+    // compact leveled compaction on `state_expiry` while `state_entries` stays in
+    // its memtable until `close()`.
+    const BATCHES: u16 = 128;
+    const ROWS_PER_BATCH: u16 = 64;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("db");
+    let table = sk(b"ttl-churn");
+    let store = FjallStore::builder(&db_path)
+        .durability(Durability::Buffered)
+        .open()
+        .unwrap();
+
+    for batch_idx in 0..BATCHES {
+        let mut batch = TableBatch::builder();
+        for row_idx in 0..ROWS_PER_BATCH {
+            let ordinal = u64::from(batch_idx) * u64::from(ROWS_PER_BATCH) + u64::from(row_idx);
+            let key = tk(&incompressible_bytes(512, 0xCAFE_0000_0000_0000 ^ ordinal));
+            let tick = if ordinal < 8_100 { 10 } else { 500 };
+            batch.put(
+                key,
+                Bytes::from_static(b"x"),
+                Some(ExpiryTick::from_raw(tick)),
+            );
+        }
+        store
+            .commit_table_batch(&table, &batch.build().unwrap())
+            .await
+            .unwrap();
+    }
+
+    let (flushed_files, flushed_bytes) =
+        wait_for_user_sstable_flush(&db_path.join("keyspaces")).await;
+    assert!(
+        flushed_files >= 1 && flushed_bytes > 0,
+        "expected `state_expiry` 4 MiB memtable to flush >= 1 SSTable before 64 MiB, got files={flushed_files}, bytes={flushed_bytes}"
+    );
+
+    sweep_expired_and_verify_survivors(store, &db_path, &table).await;
+}
+
+async fn sweep_expired_and_verify_survivors(store: FjallStore, db_path: &Path, table: &StreamKey) {
+    let mut swept = 0_usize;
+    loop {
+        let page = store
+            .scan_expired_entries(table, ExpiryTick::from_raw(100), None, scan_limit(256))
+            .await
+            .unwrap();
+        if page.entries.is_empty() {
+            break;
+        }
+        let mut del = TableBatch::builder();
+        for item in &page.entries {
+            del.expect(item.key.clone(), ExpectedEntry::Revision(item.revision))
+                .delete(item.key.clone());
+        }
+        swept += page.entries.len();
+        store
+            .commit_table_batch(table, &del.build().unwrap())
+            .await
+            .unwrap();
+    }
+    assert_eq!(swept, 8_100);
+    store.flush().await.unwrap();
+    store.close().await.unwrap();
+
+    let reopened = FjallStore::builder(db_path).open().unwrap();
+    let remaining_expired = reopened
+        .scan_expired_entries(table, ExpiryTick::from_raw(100), None, ScanLimit::MAX)
+        .await
+        .unwrap();
+    assert_eq!(remaining_expired.entries.len(), 0);
+
+    let survivors = reopened
+        .scan_expired_entries(table, ExpiryTick::from_raw(600), None, ScanLimit::MAX)
+        .await
+        .unwrap();
+    assert_eq!(survivors.entries.len(), 92);
+    reopened.close().await.unwrap();
+}

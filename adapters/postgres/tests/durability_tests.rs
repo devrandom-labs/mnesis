@@ -494,7 +494,7 @@ async fn unsafe_server_settings_reject_runtime_and_migration_without_repair() {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
         pool.close().await;
     }
 }
