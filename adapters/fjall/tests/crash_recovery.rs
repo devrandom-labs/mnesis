@@ -10,12 +10,17 @@
 use mnesis_store::checkpoint::{CheckpointMode, CheckpointStore, CheckpointWrite};
 #[path = "support/checkpoint.rs"]
 mod checkpoint;
+use bytes::Bytes;
 use futures::TryStreamExt;
 use mnesis::Version;
 use mnesis_fjall::{AllIndex, Durability, FjallStore, GlobalSeq};
 use mnesis_store::envelope::pending_envelope;
 use mnesis_store::import::{AtomicAppend, PlannedAppend};
 use mnesis_store::state::SnapshotStore;
+use mnesis_store::table::{
+    AtomicProjectionStore, ExpiryTick, ScanLimit, ScopedTableBatch, StateTableStore, TableBatch,
+    TableKey,
+};
 use mnesis_store::{PendingBatch, RawEventStore, StreamKey};
 use std::io::Write;
 use std::num::NonZeroU32;
@@ -109,6 +114,7 @@ async fn write_child(path: &str) {
     )
     .await
     .unwrap();
+    write_tables_and_projection(&store, schema).await;
     if policy == "buffered-flush" {
         store.flush().await.unwrap();
     }
@@ -121,6 +127,120 @@ async fn write_child(path: &str) {
     loop {
         std::thread::park();
     }
+}
+
+fn tk(bytes: &[u8]) -> TableKey {
+    TableKey::try_from_slice(bytes).unwrap()
+}
+
+async fn write_tables_and_projection(store: &FjallStore, schema: NonZeroU32) {
+    let t_direct = StreamKey::from_slice(b"t_direct");
+    let mut seed = TableBatch::builder();
+    seed.put(
+        tk(b"k_keep"),
+        Bytes::from_static(&[11, 22]),
+        Some(ExpiryTick::from_raw(50)),
+    )
+    .put(tk(b"k_gone"), Bytes::from_static(&[99]), None);
+    store
+        .commit_table_batch(&t_direct, &seed.build().unwrap())
+        .await
+        .unwrap();
+
+    let mut remove = TableBatch::builder();
+    remove.delete(tk(b"k_gone"));
+    store
+        .commit_table_batch(&t_direct, &remove.build().unwrap())
+        .await
+        .unwrap();
+
+    let ckpt_tbl = StreamKey::from_slice(b"ckpt_tbl");
+    let t_proj = StreamKey::from_slice(b"t_proj");
+    let proj_state = vec![1, 2, 3];
+    let mut proj_batch = TableBatch::builder();
+    proj_batch.put(
+        tk(b"k_proj"),
+        Bytes::from_static(&[33, 44]),
+        Some(ExpiryTick::from_raw(90)),
+    );
+    let built_proj = proj_batch.build().unwrap();
+    <FjallStore as AtomicProjectionStore<Version>>::commit_checkpoint_with_tables(
+        store,
+        &ckpt_tbl,
+        CheckpointWrite {
+            expected: None,
+            schema_version: schema,
+            position: Version::new(2).unwrap(),
+            state: &proj_state,
+            mode: CheckpointMode::Advance,
+        },
+        &[],
+        &[ScopedTableBatch {
+            table: &t_proj,
+            batch: &built_proj,
+        }],
+    )
+    .await
+    .unwrap();
+}
+
+async fn check_recovered_tables(store: &FjallStore, schema: NonZeroU32) {
+    let t_direct = StreamKey::from_slice(b"t_direct");
+    let kept = store
+        .get_entry(&t_direct, &tk(b"k_keep"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.value, Bytes::from_static(&[11, 22]));
+    assert_eq!(kept.expires_at, Some(ExpiryTick::from_raw(50)));
+    assert!(
+        store
+            .get_entry(&t_direct, &tk(b"k_gone"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let expired = store
+        .scan_expired_entries(&t_direct, ExpiryTick::from_raw(50), None, ScanLimit::MAX)
+        .await
+        .unwrap();
+    assert_eq!(expired.entries.len(), 1);
+    assert_eq!(expired.entries[0].key, tk(b"k_keep"));
+
+    let ckpt_tbl = StreamKey::from_slice(b"ckpt_tbl");
+    let hydrated = checkpoint::found(
+        <FjallStore as CheckpointStore<Vec<u8>, Version>>::hydrate_checkpoint(
+            store, &ckpt_tbl, schema,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        hydrated,
+        (
+            std::num::NonZeroU64::MIN,
+            Version::new(2).unwrap(),
+            vec![1, 2, 3],
+        )
+    );
+
+    let t_proj = StreamKey::from_slice(b"t_proj");
+    let proj_entry = store
+        .get_entry(&t_proj, &tk(b"k_proj"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(proj_entry.value, Bytes::from_static(&[33, 44]));
+    assert_eq!(proj_entry.expires_at, Some(ExpiryTick::from_raw(90)));
+
+    let mut post_crash = TableBatch::builder();
+    post_crash.put(tk(b"k_after"), Bytes::from_static(&[77]), None);
+    let committed = store
+        .commit_table_batch(&t_direct, &post_crash.build().unwrap())
+        .await
+        .unwrap();
+    assert!(committed.last_revision.unwrap().get() > 3);
 }
 
 fn index_mode(mode: &str) -> AllIndex {
@@ -206,4 +326,5 @@ async fn check_recovered(path: &std::path::Path, mode: &str) {
             .as_u64(),
         4
     );
+    check_recovered_tables(&store, schema).await;
 }

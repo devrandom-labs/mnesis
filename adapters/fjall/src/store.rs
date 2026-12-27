@@ -9,7 +9,7 @@ use mnesis_store::PendingBatch;
 use mnesis_store::PendingEnvelope;
 use mnesis_store::StreamKey;
 use mnesis_store::error::{AppendError, AppendValidationError};
-use mnesis_store::store::RawEventStore;
+use mnesis_store::store::{AllWatermarkStore, RawEventStore};
 use mnesis_store::wake::WakeSource;
 use mnesis_wake::{NotifyError, StreamNotifiers, WakeReg};
 use std::sync::Arc;
@@ -247,6 +247,17 @@ impl RawEventStore for Storage {
                 },
                 |after| ScanCursor::open(self.partitions.events_global(), GlobalScan, after),
             )
+    }
+}
+
+/// Appends commit one at a time and advance the counter in the same
+/// transaction as their events, so the committed counter is already settled.
+impl AllWatermarkStore for Storage {
+    async fn await_readable_head(&self) -> Result<Option<GlobalSeq>, FjallError> {
+        if self.partitions.all_index() == AllIndex::Disabled {
+            return Err(FjallError::AllIndexDisabled);
+        }
+        self.partitions.readable_head(&self.db.read_tx())
     }
 }
 

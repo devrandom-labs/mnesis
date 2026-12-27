@@ -12,12 +12,15 @@ use fjall::{
 use mnesis::{ErrorId, Version};
 use mnesis_store::StreamKey;
 
+use crate::GlobalSeq;
 use crate::error::FjallError;
 use crate::plan::StagedRow;
 use crate::wire_key::{decode_stream_version, encode_stream_version};
 
 mod inbox;
+mod table;
 pub use inbox::PolicyRow;
+pub use table::TableScope;
 
 mod sealed {
     pub trait Sealed {}
@@ -74,6 +77,14 @@ pub fn scan_defaults() -> KeyspaceCreateOptions {
         .data_block_compression_policy(CompressionPolicy::all(CompressionType::Lz4))
 }
 
+/// Options for state-table rows: the point-read tuning (4 KiB blocks + 15-bit
+/// bloom) **plus all-levels LZ4**, because rows are caller-encoded records like
+/// the projection state measured by `benches/projection_storage`.
+pub fn table_defaults() -> KeyspaceCreateOptions {
+    point_read_defaults()
+        .data_block_compression_policy(CompressionPolicy::all(CompressionType::Lz4))
+}
+
 /// Options for the projection-state partition: the point-read metadata tuning
 /// (4 KiB blocks + 15-bit bloom, because projection state is point-read by id)
 /// **plus all-levels LZ4**.
@@ -88,8 +99,7 @@ pub fn scan_defaults() -> KeyspaceCreateOptions {
 /// constraints on the `IoT`/mobile target, so LZ4-on is the safe default.
 #[cfg(feature = "projection")]
 pub fn projection_defaults() -> KeyspaceCreateOptions {
-    point_read_defaults()
-        .data_block_compression_policy(CompressionPolicy::all(CompressionType::Lz4))
+    table_defaults()
 }
 
 /// The single key under which the store-global sequence counter is kept in the
@@ -142,6 +152,8 @@ pub struct Partitions {
     events: SingleWriterTxKeyspace,
     events_global: SingleWriterTxKeyspace,
     global: SingleWriterTxKeyspace,
+    state_entries: SingleWriterTxKeyspace,
+    state_expiry: SingleWriterTxKeyspace,
     #[cfg(feature = "snapshot")]
     snapshots: SingleWriterTxKeyspace,
     #[cfg(feature = "projection")]
@@ -161,7 +173,8 @@ impl Partitions {
     /// The two event-frame partitions are passed as one `(events, events_global)`
     /// pair — they always travel together (normalized + `$all` denormalized copy,
     /// configured from the same `events_config` closure), so grouping them keeps
-    /// the arity within the project's five-argument ceiling.
+    /// the arity within the project's five-argument ceiling. `global` is grouped
+    /// with the state tables because it holds their revision counter.
     ///
     /// Not `const`: destructuring the event-frame tuple would require dropping
     /// the pair at compile time, which const eval forbids. `new` is only called
@@ -169,7 +182,11 @@ impl Partitions {
     pub fn new(
         streams: SingleWriterTxKeyspace,
         (events, events_global): (SingleWriterTxKeyspace, SingleWriterTxKeyspace),
-        global: SingleWriterTxKeyspace,
+        (global, state_entries, state_expiry): (
+            SingleWriterTxKeyspace,
+            SingleWriterTxKeyspace,
+            SingleWriterTxKeyspace,
+        ),
         #[cfg(feature = "snapshot")] snapshots: SingleWriterTxKeyspace,
         #[cfg(feature = "projection")] (checkpoint_global, checkpoint_stream): (
             SingleWriterTxKeyspace,
@@ -181,6 +198,8 @@ impl Partitions {
             events,
             events_global,
             global,
+            state_entries,
+            state_expiry,
             #[cfg(feature = "snapshot")]
             snapshots,
             #[cfg(feature = "projection")]
@@ -254,6 +273,22 @@ impl Partitions {
                         })?;
                 Ok(u64::from_le_bytes(raw))
             })
+    }
+
+    /// The last assigned `$all` position, or `None` before the first append.
+    pub fn readable_head(&self, tx: &impl Readable) -> Result<Option<GlobalSeq>, FjallError> {
+        tx.get(&self.global, GLOBAL_SEQ_KEY)?
+            .map(|stored| {
+                stored
+                    .as_ref()
+                    .try_into()
+                    .ok()
+                    .and_then(|raw| GlobalSeq::new(u64::from_le_bytes(raw)))
+                    .ok_or_else(|| FjallError::CorruptMeta {
+                        stream_id: ErrorId::from_display(&"global_seq"),
+                    })
+            })
+            .transpose()
     }
 
     // ----- write-transaction writes -------------------------------------

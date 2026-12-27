@@ -2,7 +2,9 @@ use crate::Durability;
 use crate::error::FjallError;
 #[cfg(feature = "projection")]
 use crate::partition::projection_defaults;
-use crate::partition::{AllIndex, KeyspaceConfig, Partitions, point_read_defaults, scan_defaults};
+use crate::partition::{
+    AllIndex, KeyspaceConfig, Partitions, point_read_defaults, scan_defaults, table_defaults,
+};
 use crate::store::Storage;
 use crate::{BlockingConfig, FjallStore};
 use fjall::KeyspaceCreateOptions;
@@ -177,6 +179,8 @@ impl<S: KeyspaceConfig, E: KeyspaceConfig> FjallStoreBuilder<S, E> {
         let checkpoint_stream = db.keyspace("checkpoints_stream", projection_defaults)?;
 
         let global = db.keyspace("global", point_read_defaults)?;
+        let state_entries = db.keyspace("state_entries", table_defaults)?;
+        let state_expiry = db.keyspace("state_expiry", point_read_defaults)?;
 
         FjallStore::new(
             Storage {
@@ -184,7 +188,7 @@ impl<S: KeyspaceConfig, E: KeyspaceConfig> FjallStoreBuilder<S, E> {
                 partitions: Partitions::new(
                     streams,
                     (events, events_global),
-                    global,
+                    (global, state_entries, state_expiry),
                     #[cfg(feature = "snapshot")]
                     snapshots,
                     #[cfg(feature = "projection")]

@@ -1,6 +1,6 @@
 # mnesis-fjall
 
-Embedded **[fjall](https://crates.io/crates/fjall) LSM-tree** event-store adapter for [Mnesis](https://github.com/devrandom-labs/mnesis) — the default on-device store for the IoT/mobile-first target. Implements `RawEventStore`, `WakeSource`, `AtomicAppend`, `StreamLister`, and the `SnapshotStore` cache and conditional `CheckpointStore` seams.
+Embedded **[fjall](https://crates.io/crates/fjall) LSM-tree** event-store adapter for [Mnesis](https://github.com/devrandom-labs/mnesis) — the default on-device store for the IoT/mobile-first target. Implements `RawEventStore`, `WakeSource`, `AllWatermarkStore`, `StateTableStore`, `AtomicAppend`, `StreamLister`, and the `SnapshotStore` cache, conditional `CheckpointStore` and `AtomicProjectionStore` seams.
 
 Reads reuse aligned Fjall buffers through its `bytes_1` feature. Unaligned SST
 buffers are copied once into an aligned owner so payload addresses remain
@@ -22,7 +22,7 @@ let store = FjallStore::builder(path).open()?.into_store();
 | Feature | Adds |
 |---------|------|
 | `snapshot` | Aggregate snapshot persistence |
-| `projection` | Projection-state persistence (all-levels LZ4 partition) |
+| `projection` | Projection-state persistence (all-levels LZ4 partition) and atomic checkpoint + state-table commits |
 | `export` / `import` | Backup/restore (`StreamLister`, `ConsistentExporter`, `AtomicAppend`) |
 
 ## MSRV & stability
@@ -133,6 +133,33 @@ schema rebuild. Snapshot cache writes cannot bypass checkpoint revisions.
 The projection owns its state; `flush()` saves its matching pair. Failed or
 canceled writes require reloading, since they may have committed. Schema
 replacement requires an explicit `Projection::rebuild`.
+
+### State tables
+
+`StateTableStore` keeps revisioned rows in two keyspaces that every open creates
+when missing, without a layout upgrade. `state_entries` holds the rows under
+`[u16 BE id length][table id][key]`, with all-levels LZ4. `state_expiry` orders
+the rows that expire by `(expires_at, key)`. Each keyspace carries its own
+memtable, including in stores that never use a table.
+
+A batch checks its preconditions, writes rows and index entries, and advances the
+store-wide revision in one writer transaction under the selected durability
+policy. The revision lives in `global` and never decreases, so deleting or
+clearing a table cannot make an old revision valid again. Every read uses one
+database snapshot. An index entry that disagrees with its row returns
+`FjallError::CorruptValue`; it is never skipped.
+
+Table IDs permit 1–4,096 bytes and row keys 1–1,024 bytes. A row's key and value
+together may not exceed 16 MiB (`MAX_TABLE_SCAN_BYTES`). `DeleteRange` and rebuild
+clears hold the affected keys in memory until commit, so remove very large tables
+in smaller ranges where atomicity allows.
+
+With `projection`, `commit_checkpoint_with_tables` commits a checkpoint and its
+tables in the same transaction. A rebuild clears the listed tables first and
+does not decode their rows, so it also replaces rows that no longer decode.
+
+`await_readable_head` returns the committed `$all` counter. It returns
+`FjallError::AllIndexDisabled` under `AllIndex::Disabled`, like `read_all`.
 
 ### Consistent multi-stream export
 

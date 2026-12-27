@@ -1,7 +1,7 @@
 //! Revision-checked checkpoint records and single-transaction replacement.
 
 use core::num::{NonZeroU32, NonZeroU64};
-use fjall::{Readable, SingleWriterTxKeyspace};
+use fjall::{Readable, SingleWriterTxKeyspace, SingleWriterWriteTx};
 use mnesis::{ErrorId, Id, Version};
 use mnesis_store::checkpoint::{
     CheckpointError, CheckpointHydrated, CheckpointStore, CheckpointWrite,
@@ -14,7 +14,8 @@ use crate::{FjallError, GlobalSeq};
 /// `[schema:u32 LE][revision:u64 BE][position:u64 BE][payload]`.
 pub const HEADER_SIZE: usize = 20;
 
-trait Position: Copy + Ord + Send {
+/// A checkpoint position and the keyspace holding checkpoints of that type.
+pub trait Position: Copy + Ord + Send + 'static {
     fn keyspace(partitions: &Partitions) -> &SingleWriterTxKeyspace;
     fn from_u64(value: u64) -> Option<Self>;
     fn as_u64(self) -> u64;
@@ -70,6 +71,51 @@ fn decode<'a, P: Position>(
     Ok((revision, schema, position, &bytes[HEADER_SIZE..]))
 }
 
+/// Validate the id and state length, then lay out the complete record. Its
+/// revision stays zero until [`Storage::stage_checkpoint`] fills it in, so the
+/// copy happens before the serialized writer is acquired.
+pub fn prepare<P: Position>(
+    id: &impl Id,
+    write: &CheckpointWrite<'_, Vec<u8>, P>,
+) -> Result<Vec<u8>, FjallError> {
+    crate::limits::validate_key(id.as_ref(), crate::MAX_KEY_LEN)?;
+    let len = crate::limits::checkpoint_value_len(write.state.len())?;
+    let mut record = Vec::with_capacity(len);
+    record.extend_from_slice(&write.schema_version.get().to_le_bytes());
+    record.extend_from_slice(&0_u64.to_be_bytes());
+    record.extend_from_slice(&write.position.as_u64().to_be_bytes());
+    record.extend_from_slice(write.state);
+    Ok(record)
+}
+
+impl Storage {
+    /// Revision, schema and position of the stored checkpoint, if any.
+    pub(crate) fn checkpoint_metadata<P: Position>(
+        &self,
+        tx: &impl Readable,
+        id: &impl Id,
+    ) -> Result<Option<(NonZeroU64, NonZeroU32, P)>, FjallError> {
+        tx.get(P::keyspace(&self.partitions), id.as_ref())?
+            .map(|value| {
+                decode::<P>(&value, id)
+                    .map(|(revision, schema, position, _)| (revision, schema, position))
+            })
+            .transpose()
+    }
+
+    /// Stage a [`prepare`]d record under the revision validated in this `tx`.
+    pub(crate) fn stage_checkpoint<P: Position>(
+        &self,
+        tx: &mut SingleWriterWriteTx<'_>,
+        id: &impl Id,
+        revision: NonZeroU64,
+        mut record: Vec<u8>,
+    ) {
+        record[4..12].copy_from_slice(&revision.get().to_be_bytes());
+        tx.insert(P::keyspace(&self.partitions), id.as_ref(), record);
+    }
+}
+
 impl<P: Position> CheckpointStore<Vec<u8>, P> for Storage {
     type Error = FjallError;
 
@@ -101,35 +147,14 @@ impl<P: Position> CheckpointStore<Vec<u8>, P> for Storage {
         id: &impl Id,
         write: CheckpointWrite<'_, Vec<u8>, P>,
     ) -> Result<NonZeroU64, CheckpointError<Self::Error>> {
-        crate::limits::validate_key(id.as_ref(), crate::MAX_KEY_LEN)
-            .map_err(CheckpointError::Store)?;
-        let len = crate::limits::checkpoint_value_len(write.state.len())
-            .map_err(CheckpointError::Store)?;
-        // Prepare the complete value before acquiring the serialized writer.
-        // Only the validated revision bytes are filled while holding the lock.
-        let mut bytes = Vec::with_capacity(len);
-        bytes.extend_from_slice(&write.schema_version.get().to_le_bytes());
-        bytes.extend_from_slice(&0_u64.to_be_bytes());
-        bytes.extend_from_slice(&write.position.as_u64().to_be_bytes());
-        bytes.extend_from_slice(write.state);
-        let keyspace = P::keyspace(&self.partitions);
+        let record = prepare(id, &write).map_err(CheckpointError::Store)?;
         let revision = {
             let mut tx = self.write_tx();
-            let current = tx
-                .get(keyspace, id.as_ref())
-                .map_err(FjallError::Io)
-                .map_err(CheckpointError::Store)?;
-            let metadata = current
-                .as_ref()
-                .map(|value| {
-                    decode::<P>(value, id)
-                        .map(|(revision, schema, position, _)| (revision, schema, position))
-                })
-                .transpose()
+            let metadata = self
+                .checkpoint_metadata(&tx, id)
                 .map_err(CheckpointError::Store)?;
             let next = write.next_revision(metadata)?;
-            bytes[4..12].copy_from_slice(&next.get().to_be_bytes());
-            tx.insert(keyspace, id.as_ref(), bytes);
+            self.stage_checkpoint::<P>(&mut tx, id, next, record);
             tx.commit()
                 .map_err(FjallError::Io)
                 .map_err(CheckpointError::Store)?;
