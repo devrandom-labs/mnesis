@@ -18,6 +18,7 @@ use bytes::Bytes;
 use mnesis::Id;
 
 use crate::checkpoint::{CheckpointRejection, CheckpointStore, CheckpointWrite};
+use crate::error::{ErrorProvenance, StoreError};
 use crate::store::Store;
 use crate::stream_id::StreamKey;
 
@@ -237,6 +238,42 @@ pub struct TableEntry {
     pub value: Bytes,
 }
 
+impl TableEntry {
+    /// Whether this row is expired at `as_of`: it has an expiry, and that
+    /// expiry is at or before `as_of`. [`StateTableStore::scan_expired_entries`]
+    /// and [`ExpectedEntry::AbsentOrExpired`] use the same boundary.
+    #[must_use]
+    pub const fn is_expired_at(&self, as_of: ExpiryTick) -> bool {
+        expired_at(self.expires_at, as_of)
+    }
+
+    /// The facts a precondition on this row is checked against.
+    #[must_use]
+    pub const fn head(&self) -> EntryHead {
+        EntryHead {
+            revision: self.revision,
+            expires_at: self.expires_at,
+        }
+    }
+}
+
+/// The one definition of the expiry boundary.
+const fn expired_at(expires_at: Option<ExpiryTick>, as_of: ExpiryTick) -> bool {
+    match expires_at {
+        Some(expiry) => expiry.as_raw() <= as_of.as_raw(),
+        None => false,
+    }
+}
+
+/// The stored facts a precondition is checked against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryHead {
+    /// Revision assigned by the put that wrote the row.
+    pub revision: NonZeroU64,
+    /// Expiry stored with the row.
+    pub expires_at: Option<ExpiryTick>,
+}
+
 /// Rows in ascending key order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TablePage {
@@ -267,6 +304,7 @@ pub struct ExpiredPage {
 
 /// What a batch requires of one row before it may commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ExpectedEntry {
     /// No row exists.
     Absent,
@@ -274,6 +312,13 @@ pub enum ExpectedEntry {
     Revision(NonZeroU64),
     /// The row exists at any revision.
     Present,
+    /// No row exists, or the row that exists is expired at this tick.
+    ///
+    /// Sound only where `expires_at` means "this row is dead from this tick
+    /// on". The store reads no clock, so the tick is the writer's reading: a
+    /// writer whose clock runs ahead would treat a live row as dead. Subtract
+    /// the largest clock skew you allow before passing it.
+    AbsentOrExpired(ExpiryTick),
 }
 
 /// A precondition on one row.
@@ -283,6 +328,73 @@ pub struct KeyCondition {
     pub key: TableKey,
     /// Required state of that row.
     pub expected: ExpectedEntry,
+}
+
+impl KeyCondition {
+    /// Check this precondition against the row's current head, `None` when no
+    /// row exists.
+    ///
+    /// # Errors
+    /// This precondition, with the revision found, when it does not hold.
+    pub fn check(&self, actual: Option<EntryHead>) -> Result<(), KeyConflict> {
+        let holds = match self.expected {
+            ExpectedEntry::Absent => actual.is_none(),
+            ExpectedEntry::Revision(revision) => {
+                actual.is_some_and(|head| head.revision == revision)
+            }
+            ExpectedEntry::Present => actual.is_some(),
+            ExpectedEntry::AbsentOrExpired(as_of) => {
+                actual.is_none_or(|head| expired_at(head.expires_at, as_of))
+            }
+        };
+        if holds {
+            Ok(())
+        } else {
+            Err(KeyConflict {
+                key: self.key.clone(),
+                expected: self.expected,
+                actual: actual.map(|head| head.revision),
+            })
+        }
+    }
+}
+
+/// One precondition that did not hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyConflict {
+    /// The row that was checked.
+    pub key: TableKey,
+    /// What the batch required.
+    pub expected: ExpectedEntry,
+    /// Revision found, or `None` when the row does not exist.
+    pub actual: Option<NonZeroU64>,
+}
+
+/// Check every precondition of a batch and report all that do not hold.
+///
+/// Conflicts keep condition order. Adapters call this inside their commit critical section,
+/// with a `lookup` that reads the row's state before the batch.
+///
+/// # Errors
+/// [`TableRejection::Conflict`] when any precondition fails, or the first
+/// error `lookup` returns.
+pub fn check_all<E: From<TableRejection>>(
+    conditions: &[KeyCondition],
+    mut lookup: impl FnMut(&TableKey) -> Result<Option<EntryHead>, E>,
+) -> Result<(), E> {
+    let mut conflicts = Vec::new();
+    for condition in conditions {
+        let actual = lookup(&condition.key)?;
+        conflicts.extend(condition.check(actual).err());
+    }
+    let mut failed = conflicts.into_iter();
+    failed.next().map_or(Ok(()), |first| {
+        Err(TableRejection::Conflict {
+            first,
+            rest: failed.collect(),
+        }
+        .into())
+    })
 }
 
 /// Range bounds that cannot contain a key.
@@ -556,15 +668,17 @@ pub struct CommittedBatch {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TableRejection {
-    /// A precondition did not hold.
-    #[error("state table key conflict on {key:?}: expected {expected:?}, found {actual:?}")]
+    /// At least one precondition did not hold. `first` and `rest` together list
+    /// every failed precondition of the batch, in condition order.
+    #[error(
+        "state table key conflict on {:?}: expected {:?}, found {:?} ({} further conflicts)",
+        first.key, first.expected, first.actual, rest.len()
+    )]
     Conflict {
-        /// The row that was checked.
-        key: TableKey,
-        /// What the batch required.
-        expected: ExpectedEntry,
-        /// Revision found, or `None` when the row does not exist.
-        actual: Option<NonZeroU64>,
+        /// The first precondition that did not hold.
+        first: KeyConflict,
+        /// Every later precondition that did not hold.
+        rest: Vec<KeyConflict>,
     },
     /// The table id has an invalid length.
     #[error(transparent)]
@@ -582,17 +696,97 @@ pub enum TableRejection {
     RevisionOverflow,
 }
 
+impl TableRejection {
+    /// Every failed precondition in condition order; empty unless this is a
+    /// [`Conflict`](Self::Conflict).
+    pub fn conflicts(&self) -> impl Iterator<Item = &KeyConflict> {
+        let (first, rest) = match self {
+            Self::Conflict { first, rest } => (Some(first), rest.as_slice()),
+            Self::InvalidTableId(_) | Self::EntryTooLarge { .. } | Self::RevisionOverflow => {
+                (None, [].as_slice())
+            }
+        };
+        first.into_iter().chain(rest)
+    }
+}
+
 /// Separate storage failures from proven non-mutating rejections.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TableError<E> {
-    /// Storage failure. A failed commit may have taken effect, so callers must
-    /// reload before retrying.
-    #[error("state table storage failed")]
-    Store(#[source] E),
-    /// The operation was rejected without changing storage.
+    /// A precondition or limit refused the call. Storage is unchanged.
     #[error(transparent)]
     Rejected(#[from] TableRejection),
+    /// [`ErrorProvenance::NotApplied`]: the call was refused before it ran, or
+    /// its transaction ended without a commit, for a passing cause. The same
+    /// call may be repeated as it is.
+    #[error("state table call was not applied")]
+    NotApplied(#[source] E),
+    /// [`ErrorProvenance::Store`]: a write may have taken effect, or the cause
+    /// is lasting. Reload before another decision.
+    #[error("state table storage failed")]
+    Store(#[source] E),
+}
+
+impl<E: StoreError> TableError<E> {
+    /// Wrap an adapter error in the variant its provenance selects.
+    #[must_use]
+    pub fn from_store(error: E) -> Self {
+        match error.provenance() {
+            ErrorProvenance::NotApplied => Self::NotApplied(error),
+            ErrorProvenance::Store => Self::Store(error),
+        }
+    }
+}
+
+/// One table's batch within an atomic multi-table commit.
+#[derive(Clone, Copy, Debug)]
+pub struct ScopedTableBatch<'a> {
+    /// Target table.
+    pub table: &'a StreamKey,
+    /// Preconditions and mutations for that table.
+    pub batch: &'a TableBatch,
+}
+
+/// A failed atomic multi-table commit. [`Store`](Self::Store) is the only
+/// variant after which storage may have changed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum TableBatchesError<E> {
+    /// A table is named twice.
+    #[error("duplicate state table `{table}` in atomic table batches")]
+    DuplicateTable {
+        /// The repeated table.
+        table: StreamKey,
+    },
+    /// One table's id or batch was rejected.
+    #[error("state table `{table}` rejected batch: {rejection}")]
+    TableRejected {
+        /// The rejecting table.
+        table: StreamKey,
+        /// Why it was rejected.
+        #[source]
+        rejection: TableRejection,
+    },
+    /// [`ErrorProvenance::NotApplied`]: nothing changed, for a passing cause.
+    /// The same call may be repeated as it is.
+    #[error("atomic state table batches were not applied")]
+    NotApplied(#[source] E),
+    /// [`ErrorProvenance::Store`]: the commit may have taken effect, or the
+    /// cause is lasting. Reload before another decision.
+    #[error("atomic state table batches storage failed")]
+    Store(#[source] E),
+}
+
+impl<E: StoreError> TableBatchesError<E> {
+    /// Wrap an adapter error in the variant its provenance selects.
+    #[must_use]
+    pub fn from_store(error: E) -> Self {
+        match error.provenance() {
+            ErrorProvenance::NotApplied => Self::NotApplied(error),
+            ErrorProvenance::Store => Self::Store(error),
+        }
+    }
 }
 
 /// Revisioned rows grouped into independent tables.
@@ -609,7 +803,7 @@ pub enum TableError<E> {
 /// [`TableRejection::EntryTooLarge`].
 pub trait StateTableStore: Send + Sync {
     /// Adapter-specific storage failure.
-    type Error: core::error::Error + Send + Sync + 'static;
+    type Error: StoreError;
 
     /// Read one row.
     fn get_entry(
@@ -646,6 +840,31 @@ pub trait StateTableStore: Send + Sync {
         table: &impl Id,
         batch: &TableBatch,
     ) -> impl Future<Output = Result<CommittedBatch, TableError<Self::Error>>> + Send;
+
+    /// Check every precondition of every batch against the state before the
+    /// commit, then apply every batch's mutations in `tables` order, all
+    /// atomically. Returns one [`CommittedBatch`] per input, in input order.
+    ///
+    /// Every table's batch sees only state from before the commit, and each
+    /// table may be named once. Revisions assigned by later batches are greater
+    /// than those assigned by earlier ones. An empty slice commits nothing and
+    /// returns an empty vector.
+    ///
+    /// There is no default body: looping over
+    /// [`commit_table_batch`](Self::commit_table_batch) would compile for every
+    /// adapter and silently not be atomic.
+    fn commit_table_batches(
+        &self,
+        tables: &[ScopedTableBatch<'_>],
+    ) -> impl Future<Output = Result<Vec<CommittedBatch>, TableBatchesError<Self::Error>>> + Send;
+
+    /// The most distinct keys the conditions, puts and deletes of one batch may
+    /// touch before this adapter locks the whole table instead of each key, or
+    /// `None` when it states no such limit. A caller that keeps every batch at
+    /// or below this, without a range delete, never causes the coarser lock.
+    fn point_lock_keys(&self) -> Option<NonZeroUsize> {
+        None
+    }
 }
 
 macro_rules! forward_state_tables {
@@ -687,6 +906,18 @@ macro_rules! forward_state_tables {
             ) -> impl Future<Output = Result<CommittedBatch, TableError<Self::Error>>> + Send {
                 S::commit_table_batch($inner(self), table, batch)
             }
+
+            fn commit_table_batches(
+                &self,
+                tables: &[ScopedTableBatch<'_>],
+            ) -> impl Future<Output = Result<Vec<CommittedBatch>, TableBatchesError<Self::Error>>> + Send
+            {
+                S::commit_table_batches($inner(self), tables)
+            }
+
+            fn point_lock_keys(&self) -> Option<NonZeroUsize> {
+                S::point_lock_keys($inner(self))
+            }
         }
     };
 }
@@ -695,41 +926,18 @@ forward_state_tables!([?Sized], &S, Deref::deref);
 forward_state_tables!([?Sized], Arc<S>, Deref::deref);
 forward_state_tables!([Sized], Store<S>, Store::raw);
 
-/// One table's batch within an atomic checkpoint commit.
-#[derive(Clone, Copy, Debug)]
-pub struct ScopedTableBatch<'a> {
-    /// Target table.
-    pub table: &'a StreamKey,
-    /// Preconditions and mutations for that table.
-    pub batch: &'a TableBatch,
-}
-
-/// A failed atomic checkpoint and table commit. Every variant except
-/// [`Store`](Self::Store) proves that nothing changed.
+/// A failed atomic checkpoint and table commit.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AtomicCheckpointError<E> {
-    /// Storage failure; the commit outcome may be uncertain.
-    #[error("atomic checkpoint + table storage failed")]
-    Store(#[source] E),
-    /// The checkpoint write was rejected.
+    /// The checkpoint write was rejected. Storage is unchanged.
     #[error(transparent)]
     CheckpointRejected(#[from] CheckpointRejection),
-    /// A table is named twice among the batches, or twice among the clears.
-    #[error("duplicate state table `{table}` in atomic checkpoint batch")]
-    DuplicateTable {
-        /// The repeated table.
-        table: StreamKey,
-    },
-    /// One table's id or batch was rejected.
-    #[error("state table `{table}` rejected batch: {rejection}")]
-    TableRejected {
-        /// The rejecting table.
-        table: StreamKey,
-        /// Why it was rejected.
-        #[source]
-        rejection: TableRejection,
-    },
+    /// The table half was rejected, or the one transaction that carries both
+    /// halves failed. A table named twice among the clears is reported as
+    /// [`TableBatchesError::DuplicateTable`] too.
+    #[error(transparent)]
+    Tables(#[from] TableBatchesError<E>),
 }
 
 /// Commits a projection checkpoint together with the tables it maintains.

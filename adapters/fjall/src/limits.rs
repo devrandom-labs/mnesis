@@ -41,6 +41,17 @@ fn value_len(payload: usize, header: usize) -> Result<usize, FjallError> {
 #[allow(clippy::expect_used, reason = "boundary test assertions")]
 mod tests {
     use super::*;
+    use mnesis_store::error::{ErrorProvenance, StoreError};
+
+    #[test]
+    fn refused_key_and_state_sizes_are_lasting_store_provenance() {
+        for key in [&[][..], &[0; 3]] {
+            let refused = validate_key(key, 2).expect_err("length outside 1..=2");
+            assert_eq!(refused.provenance(), ErrorProvenance::Store);
+        }
+        let refused = value_len(usize::MAX, 1).expect_err("length overflows");
+        assert_eq!(refused.provenance(), ErrorProvenance::Store);
+    }
 
     #[cfg(feature = "snapshot")]
     #[test]

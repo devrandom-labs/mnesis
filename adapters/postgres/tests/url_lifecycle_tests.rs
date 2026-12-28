@@ -10,6 +10,8 @@
 
 #[path = "support/cluster.rs"]
 mod cluster;
+#[path = "support/limits.rs"]
+mod limits;
 
 use std::collections::{BTreeSet, HashSet};
 #[cfg(all(feature = "snapshot", feature = "projection"))]
@@ -21,7 +23,8 @@ use std::time::Duration;
 use futures::TryStreamExt;
 use mnesis::Version;
 use mnesis_postgres::{
-    Limits, PgAllPos, PostgresError, PostgresPoolConfig, PostgresPoolSize, PostgresStore,
+    Limits, PgAllPos, PostgresError, PostgresPoolConfig, PostgresPoolSize, PostgresSessionLimits,
+    PostgresStore,
 };
 #[cfg(all(feature = "snapshot", feature = "projection"))]
 use mnesis_store::checkpoint::{
@@ -316,12 +319,13 @@ fn postgres_pool_config_standard_and_default_match_expected_contract() {
     let standard = PostgresPoolConfig::standard();
     assert_eq!(standard, DEFAULT_CFG_CHECK);
     assert_eq!(standard.max_connections, PostgresPoolSize::DEFAULT);
-    assert_eq!(standard.acquire_timeout, Duration::from_secs(30));
+    assert_eq!(standard.acquire_timeout, Duration::from_millis(1_500));
     assert_eq!(PostgresPoolConfig::default(), standard);
 
     let custom = PostgresPoolConfig {
         max_connections: PostgresPoolSize::MIN,
         acquire_timeout: Duration::from_secs(5),
+        session: PostgresSessionLimits::standard(),
     };
     assert_ne!(custom, standard);
     assert_eq!(custom.max_connections.get(), 2);
@@ -375,6 +379,7 @@ async fn migrate_url_connect_close_and_connect_with_round_trip_without_caller_sq
     let max_timeout_cfg = PostgresPoolConfig {
         max_connections: PostgresPoolSize::MIN,
         acquire_timeout: Duration::MAX,
+        session: PostgresSessionLimits::standard(),
     };
     PostgresStore::connect_with(&url, max_timeout_cfg, Limits::default())
         .await
@@ -388,6 +393,7 @@ async fn migrate_url_connect_close_and_connect_with_round_trip_without_caller_sq
     let custom_cfg = PostgresPoolConfig {
         max_connections: PostgresPoolSize::new(3).unwrap(),
         acquire_timeout: Duration::from_secs(5),
+        session: PostgresSessionLimits::standard(),
     };
     let reopened = PostgresStore::connect_with(&url, custom_cfg, Limits::default())
         .await
@@ -456,6 +462,7 @@ async fn server_synchronous_commit_off_is_upgraded_to_on_across_migrate_connect_
     let min_cfg = PostgresPoolConfig {
         max_connections: PostgresPoolSize::MIN,
         acquire_timeout: Duration::from_secs(10),
+        session: PostgresSessionLimits::standard(),
     };
     let reopened = PostgresStore::connect_with(&url, min_cfg, Limits::default())
         .await
@@ -628,7 +635,7 @@ async fn close_on_from_pool_stops_listener_without_closing_caller_owned_pool() {
     let observer = observer_pool(&cluster).await;
     PostgresStore::migrate_url(&url).await.unwrap();
 
-    let caller_pool = PgPoolOptions::new()
+    let caller_pool = limits::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -686,6 +693,7 @@ async fn concurrent_appends_and_reads_on_connect_with_linearize_and_close_cleanl
     let cfg = PostgresPoolConfig {
         max_connections: PostgresPoolSize::new(6).unwrap(),
         acquire_timeout: Duration::from_secs(10),
+        session: PostgresSessionLimits::standard(),
     };
     let store = PostgresStore::connect_with(&url, cfg, Limits::default())
         .await
@@ -828,7 +836,7 @@ async fn distinct_ddl_timeouts(observer: &PgPool) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn caller_supplied_pools_keep_zero_idle_timeout_through_migrate_and_from_pool() {
+async fn caller_supplied_pool_is_never_changed_and_refused_while_unlimited() {
     if !native_postgres_available() {
         return;
     }
@@ -853,30 +861,22 @@ async fn caller_supplied_pools_keep_zero_idle_timeout_through_migrate_and_from_p
     PostgresStore::migrate(&caller_pool).await.unwrap();
     assert_eq!(distinct_ddl_timeouts(&observer).await, ["0"]);
 
-    install_idle_tx_timeout_probe(&observer).await;
-    let store = PostgresStore::from_pool(caller_pool.clone()).await.unwrap();
-    let ev = make_event(Version::INITIAL, "CallerPool", b"untouched");
-    store
-        .append(
-            &StreamKey::from_bytes("caller-pool"),
-            None,
-            PendingBatch::of(&ev),
-        )
-        .await
-        .unwrap();
-    let write_timeouts: Vec<String> =
-        sqlx::query_scalar("SELECT timeout FROM public.observed_idle_tx_timeout")
-            .fetch_all(&observer)
-            .await
-            .unwrap();
-    assert_eq!(write_timeouts, ["0"]);
+    let refused = PostgresStore::from_pool(caller_pool.clone()).await;
+    assert!(
+        matches!(
+            refused,
+            Err(PostgresError::SessionLimits {
+                setting: "lock_timeout"
+            })
+        ),
+        "{refused:?}"
+    );
     let session_timeout: String = sqlx::query_scalar("SHOW idle_in_transaction_session_timeout")
         .fetch_one(&caller_pool)
         .await
         .unwrap();
     assert_eq!(session_timeout, "0");
 
-    store.close().await.unwrap();
     caller_pool.close().await;
     observer.close().await;
 }
@@ -915,6 +915,7 @@ async fn server_zero_idle_in_transaction_timeout_is_upgraded_to_30s_while_nonzer
     let min_cfg = PostgresPoolConfig {
         max_connections: PostgresPoolSize::MIN,
         acquire_timeout: Duration::from_secs(10),
+        session: PostgresSessionLimits::standard(),
     };
     let reconnected = PostgresStore::connect_with(&zero_url, min_cfg, Limits::default())
         .await
@@ -1152,9 +1153,9 @@ async fn export_preserves_operator_and_caller_idle_timeouts() {
         .after_connect(|connection, _metadata| {
             Box::pin(async move {
                 sqlx::query("SET idle_in_transaction_session_timeout = '9s'")
-                    .execute(connection)
+                    .execute(&mut *connection)
                     .await?;
-                Ok(())
+                PostgresSessionLimits::standard().apply(connection).await
             })
         })
         .connect(&url)

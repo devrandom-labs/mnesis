@@ -3,8 +3,8 @@ use std::num::NonZeroU64;
 use mnesis::{ErrorId, Version};
 use mnesis_store::inbox::{
     CommandCommit, CommandKey, CommandLookup, CommandWrite, GuardedCommit, GuardedWrite,
-    MAX_POLICY_BYTES, Policy, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision, PolicyValue,
-    Recording,
+    InboxError, MAX_POLICY_BYTES, Policy, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
+    PolicyValue, Recording,
 };
 use mnesis_store::{AppendError, StreamKey};
 use sqlx::{PgConnection, Row};
@@ -174,10 +174,8 @@ impl PostgresStore {
             command,
         })
     }
-}
 
-impl PolicyInbox for PostgresStore {
-    async fn read_policy(
+    async fn policy_view(
         &self,
         stream: &StreamKey,
         key: Option<CommandKey>,
@@ -193,7 +191,7 @@ impl PolicyInbox for PostgresStore {
         Ok(observed)
     }
 
-    async fn compare_policy(
+    async fn replace_policy(
         &self,
         stream: &StreamKey,
         expected: Option<PolicyRevision>,
@@ -218,6 +216,29 @@ impl PolicyInbox for PostgresStore {
         }
         Ok(change)
     }
+}
+
+impl PolicyInbox for PostgresStore {
+    async fn read_policy(
+        &self,
+        stream: &StreamKey,
+        key: Option<CommandKey>,
+    ) -> Result<PolicyRead<PgAllPos>, InboxError<PostgresError>> {
+        self.policy_view(stream, key)
+            .await
+            .map_err(InboxError::from_store)
+    }
+
+    async fn compare_policy(
+        &self,
+        stream: &StreamKey,
+        expected: Option<PolicyRevision>,
+        value: PolicyValue,
+    ) -> Result<PolicyChange, InboxError<PostgresError>> {
+        self.replace_policy(stream, expected, value)
+            .await
+            .map_err(InboxError::from_store)
+    }
 
     async fn commit_guarded(
         &self,
@@ -226,24 +247,24 @@ impl PolicyInbox for PostgresStore {
         write: GuardedWrite<'_>,
     ) -> Result<GuardedCommit<PgAllPos>, AppendError<PostgresError>> {
         validate_bytes(&[stream.as_bytes().len()], self.inner.limits)
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
         let mut tx = transaction(self, stream)
             .await
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
         let revision = metadata(&mut tx, stream)
             .await
-            .map_err(AppendError::Store)?
+            .map_err(AppendError::from_store)?
             .map(|row| row.revision);
         if revision != expected_policy {
             return self
                 .observe_policy(&mut tx, stream, Some(write.key))
                 .await
                 .map(GuardedCommit::StalePolicy)
-                .map_err(AppendError::Store);
+                .map_err(AppendError::from_store);
         }
         let installed = authority(&mut tx, stream)
             .await
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
         let Some(owner) = installed.filter(|owner| owner.epoch == write.epoch) else {
             let current = installed.map(|owner| owner.epoch);
             return Ok(GuardedCommit::Checked(CommandCommit::StaleAuthority {
@@ -252,8 +273,8 @@ impl PolicyInbox for PostgresStore {
         };
         let head = read_head(&mut tx, stream)
             .await
-            .map_err(AppendError::Store)?;
-        let actual = head_version(head.as_ref(), stream).map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
+        let actual = head_version(head.as_ref(), stream).map_err(AppendError::from_store)?;
         if actual < write.expected {
             return Ok(GuardedCommit::HeadRegressed { actual });
         }
@@ -265,7 +286,7 @@ impl PolicyInbox for PostgresStore {
             self.history(),
         )
         .await
-        .map_err(AppendError::Store)?
+        .map_err(AppendError::from_store)?
         {
             CommandLookup::Recorded(record) => CommandCommit::Replayed(record),
             CommandLookup::FingerprintMismatch => CommandCommit::FingerprintMismatch,

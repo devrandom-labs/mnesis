@@ -4,6 +4,12 @@
 #![allow(clippy::missing_panics_doc, reason = "test assertions")]
 #![allow(clippy::arithmetic_side_effects, reason = "bounded test measurements")]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 mod support;
 
 use std::io::{Write, stderr};
@@ -17,7 +23,7 @@ use mnesis_postgres::{Limits, PostgresError, PostgresStore};
 use mnesis_store::batch::MAX_BATCH;
 use mnesis_store::{BatchSize, RawEventStore, StreamKey};
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgConnectOptions;
 use tokio::time::timeout;
 
 #[path = "support/memory.rs"]
@@ -26,10 +32,10 @@ use memory::{LIVE, PEAK};
 
 #[tokio::test]
 async fn first_event_does_not_retain_the_whole_backlog() {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
+    let Some(url) = database::url() else {
         return;
     };
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -113,10 +119,10 @@ async fn seed(pool: &PgPool, id: &StreamKey, count: usize) {
 
 #[tokio::test]
 async fn page_edges_preserve_versions_and_exclusive_global_resume() {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
+    let Some(url) = database::url() else {
         return;
     };
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(8)
         .connect(&url)
         .await
@@ -194,10 +200,10 @@ async fn page_edges_preserve_versions_and_exclusive_global_resume() {
 
 #[tokio::test]
 async fn finite_scans_exclude_later_appends_and_release_the_connection_between_pages() {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
+    let Some(url) = database::url() else {
         return;
     };
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(2)
         .connect(&url)
         .await
@@ -254,10 +260,10 @@ async fn finite_scans_exclude_later_appends_and_release_the_connection_between_p
 
 #[tokio::test]
 async fn corruption_on_a_later_page_terminates_without_skipping() {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
+    let Some(url) = database::url() else {
         return;
     };
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -304,10 +310,10 @@ async fn corruption_on_a_later_page_terminates_without_skipping() {
 
 #[tokio::test]
 async fn large_rows_obey_the_default_byte_budget() {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
+    let Some(url) = database::url() else {
         return;
     };
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -355,11 +361,11 @@ async fn large_rows_obey_the_default_byte_budget() {
 }
 
 async fn with_bytes(limit: u32) -> Option<(PostgresStore, PgPool)> {
-    let url = std::env::var("DATABASE_URL").ok()?;
+    let url = database::url()?;
     let options = PgConnectOptions::from_str(&url)
         .unwrap()
         .application_name(&format!("mnesis-bytes-{}", std::process::id()));
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(4)
         .connect_with(options)
         .await

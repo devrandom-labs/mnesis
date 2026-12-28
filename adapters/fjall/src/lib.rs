@@ -95,4 +95,4 @@ pub use error::FjallError;
 pub use export::{FjallExportCursor, FjallExportSession};
 pub use global_seq::GlobalSeq;
 pub use limits::{MAX_KEY_LEN, MAX_STREAM_ID_LEN};
-pub use partition::{AllIndex, KeyspaceConfig};
+pub use partition::{AllIndex, KeyspaceConfig, StateTableMemory};

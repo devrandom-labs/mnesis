@@ -3,7 +3,7 @@ use core::num::NonZeroU64;
 
 use bytes::Bytes;
 
-use super::{CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome};
+use super::{CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome, InboxError};
 use crate::{AppendError, PendingBatch, StreamKey, Version};
 
 /// Maximum length of the opaque policy stored for each stream.
@@ -153,7 +153,7 @@ pub trait PolicyInbox: CommandInbox {
         &self,
         stream: &StreamKey,
         key: Option<CommandKey>,
-    ) -> impl Future<Output = Result<PolicyRead<Self::AllPosition>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<PolicyRead<Self::AllPosition>, InboxError<Self::Error>>> + Send;
 
     /// Install if absent, or replace the exact expected revision.
     /// Every success advances the revision, including for identical bytes.
@@ -163,7 +163,7 @@ pub trait PolicyInbox: CommandInbox {
         stream: &StreamKey,
         expected: Option<PolicyRevision>,
         value: PolicyValue,
-    ) -> impl Future<Output = Result<PolicyChange, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<PolicyChange, InboxError<Self::Error>>> + Send;
 
     /// Check the policy revision first. A mismatch returns a full keyed view.
     /// With a matching policy, check the epoch and head regression before

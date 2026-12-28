@@ -55,8 +55,12 @@
 //! encodes into [`PendingEnvelope`](mnesis_store::envelope::PendingEnvelope)s
 //! before calling you. You supply:
 //!
-//! - `type Error` — your own error type, bound
-//!   `core::error::Error + Send + Sync + 'static`. Keep it distinct from
+//! - `type Error` — your own error type, implementing
+//!   [`StoreError`](mnesis_store::StoreError): `core::error::Error + Send +
+//!   Sync + 'static` plus `provenance`, an exhaustive match that answers
+//!   `NotApplied` only for a failure you can prove changed nothing and can pass
+//!   by itself. Build `AppendError` and its siblings with their `from_store`,
+//!   which picks the variant from that answer. Keep the type distinct from
 //!   `mnesis-store`'s facade error types; the facade wraps yours, and a shared
 //!   type would double-wrap.
 //! - `type Stream` — the per-stream read cursor: an owned, `'static`,
@@ -354,9 +358,16 @@
 //!   (`Fn(S, C) -> Fut<Output = (S, C)>`), which consumes the prior pair so
 //!   it can drop the store before reopening the same storage.
 //! - [`conformance_state_table!`] — `StateTableStore` CRUD, isolation, ABA-free
-//!   revisions, preconditions, intra-batch aliasing, lexicographic/byte-capped
+//!   revisions, preconditions (including `AbsentOrExpired` at its boundary and
+//!   complete conflict reports), intra-batch aliasing, lexicographic/byte-capped
 //!   scans, expiry index paging/cleanup, defensive boundaries, and concurrent
 //!   CAS linearizability.
+//! - [`conformance_table_batches!`] — `commit_table_batches`: several tables
+//!   in one commit, all or nothing, with aligned results and one revision
+//!   sequence shared with projection commits.
+//! - [`conformance_commit_certainty!`] — a closed store refuses every call as
+//!   `NotApplied`, the refused writes left no trace, and the same writes commit
+//!   once the store is open again. Requires the `snapshot` feature.
 //! - [`conformance_atomic_projection!`] — `AtomicProjectionStore<P>` atomic
 //!   multi-table commits, full rollback on checkpoint or table rejections,
 //!   pre-condition clearing on `CheckpointMode::Rebuild`, and concurrent
@@ -368,14 +379,14 @@
 //!   close/reopen preservation of entries, expiry index, and post-delete
 //!   revision watermarks.
 //!
-//! ## `skip_unless:` for environment-gated adapters
+//! ## `gate:` for environment-gated adapters
 //!
-//! Every macro accepts an optional `skip_unless: <fn() -> bool>` that guards
-//! each generated test: when it returns `false` the test returns
-//! immediately (a vacuous pass, not a failure). `mnesis-postgres` uses this
-//! to skip the whole matrix when `DATABASE_URL` is unset locally, while
-//! still running for real under the nixosTest CI attribute that supplies a
-//! live database.
+//! Every macro accepts an optional `gate: <fn() -> Gate>` that each generated
+//! test asks first: on [`Gate::Skip`] it returns immediately, a vacuous pass.
+//! Build the gate with [`env_gate`], which also takes the variable your CI sets
+//! to forbid skipping. `mnesis-postgres` passes `DATABASE_URL` and
+//! `MNESIS_REQUIRE_DATABASE`: a local run without a database skips the matrix,
+//! and a CI job that lost its database fails.
 //!
 //! # Contract notes
 //!
@@ -421,6 +432,7 @@
     reason = "test harness — every check panics on failure"
 )]
 pub mod boundary;
+mod gate;
 pub mod inbox;
 pub mod lifecycle;
 pub mod linearizability;
@@ -428,35 +440,40 @@ pub mod policy;
 pub mod row;
 pub mod sequence;
 pub mod table;
+pub mod table_batches;
+pub mod table_conditions;
 
 #[cfg(feature = "atomic-append")]
 pub mod atomic;
 #[cfg(feature = "snapshot")]
+pub mod certainty;
+#[cfg(feature = "snapshot")]
 pub mod snapshot;
 
+pub use gate::{Gate, env_gate};
 pub use row::{ConformanceRow, SubId};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // `conformance!` macro entry points (#281)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// One generated conformance test: skip-guard, factory, check call.
+/// One generated conformance test: gate, factory, check call.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __conformance_case {
-    ($module:ident, $check:ident, $factory:expr, $skip:expr) => {
+    ($module:ident, $check:ident, $factory:expr, $gate:expr) => {
         #[tokio::test]
         async fn $check() {
-            if !($skip)() {
+            if ($gate)() == $crate::Gate::Skip {
                 return;
             }
             $crate::$module::$check(&$factory).await;
         }
     };
-    (multi_thread: $module:ident, $check:ident, $factory:expr, $skip:expr) => {
+    (multi_thread: $module:ident, $check:ident, $factory:expr, $gate:expr) => {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $check() {
-            if !($skip)() {
+            if ($gate)() == $crate::Gate::Skip {
                 return;
             }
             $crate::$module::$check(&$factory).await;
@@ -482,60 +499,60 @@ macro_rules! __conformance_case {
 #[macro_export]
 macro_rules! conformance {
     (factory: $factory:expr $(,)?) => {
-        $crate::conformance! { factory: $factory, skip_unless: || true }
+        $crate::conformance! { factory: $factory, gate: || $crate::Gate::Run }
     };
-    (factory: $factory:expr, skip_unless: $skip:expr $(,)?) => {
+    (factory: $factory:expr, gate: $gate:expr $(,)?) => {
         mod conformance_sequence {
             #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
             use super::*;
 
-            $crate::__conformance_case!(sequence, check_empty_read_yields_none, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_append_then_read_round_trips, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_versions_strictly_monotonic_and_fused, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_large_stream_completes, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_read_stream_from_is_inclusive, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_append_conflict_is_surfaced, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_append_retry_after_conflict_succeeds, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_all_empty_store_yields_none, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_append_returns_assigned_all_position, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_multi_event_append_returns_last_position, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_all_global_order_across_streams, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_all_metadata_round_trips, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_all_items_carry_their_stream_key, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_all_from_is_exclusive, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_all_multi_resume_cycles, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_all_boundary_then_new_append, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_read_stream_inclusive_read_all_exclusive_coexist, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_subscription_backlog_then_caught_up_then_live, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_subscription_resume_strict_after, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_subscription_all_backlog_then_caught_up_then_live, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_subscription_large_backlog_crosses_chunk_seam, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_subscription_absent_stream_waits_then_delivers, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_subscription_beyond_head_filters_below_bound, $factory, $skip);
-            $crate::__conformance_case!(sequence, check_two_subscribers_same_stream_both_receive, $factory, $skip);
+            $crate::__conformance_case!(sequence, check_empty_read_yields_none, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_append_then_read_round_trips, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_versions_strictly_monotonic_and_fused, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_large_stream_completes, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_read_stream_from_is_inclusive, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_append_conflict_is_surfaced, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_append_retry_after_conflict_succeeds, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_all_empty_store_yields_none, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_append_returns_assigned_all_position, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_multi_event_append_returns_last_position, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_all_global_order_across_streams, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_all_metadata_round_trips, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_all_items_carry_their_stream_key, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_all_from_is_exclusive, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_all_multi_resume_cycles, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_all_boundary_then_new_append, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_read_stream_inclusive_read_all_exclusive_coexist, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_subscription_backlog_then_caught_up_then_live, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_subscription_resume_strict_after, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_subscription_all_backlog_then_caught_up_then_live, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_subscription_large_backlog_crosses_chunk_seam, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_subscription_absent_stream_waits_then_delivers, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_subscription_beyond_head_filters_below_bound, $factory, $gate);
+            $crate::__conformance_case!(sequence, check_two_subscribers_same_stream_both_receive, $factory, $gate);
         }
 
         mod conformance_boundary {
             #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
             use super::*;
 
-            $crate::__conformance_case!(boundary, check_conflict_leaves_store_unchanged, $factory, $skip);
-            $crate::__conformance_case!(boundary, check_version_gap_batch_rejected, $factory, $skip);
-            $crate::__conformance_case!(boundary, check_wrong_first_version_rejected, $factory, $skip);
-            $crate::__conformance_case!(boundary, check_metadata_absent_vs_present_distinct, $factory, $skip);
-            $crate::__conformance_case!(boundary, check_max_length_event_type_round_trips, $factory, $skip);
-            $crate::__conformance_case!(boundary, check_prefix_stream_ids_isolated, $factory, $skip);
-            $crate::__conformance_case!(boundary, check_large_payload_round_trips, $factory, $skip);
+            $crate::__conformance_case!(boundary, check_conflict_leaves_store_unchanged, $factory, $gate);
+            $crate::__conformance_case!(boundary, check_version_gap_batch_rejected, $factory, $gate);
+            $crate::__conformance_case!(boundary, check_wrong_first_version_rejected, $factory, $gate);
+            $crate::__conformance_case!(boundary, check_metadata_absent_vs_present_distinct, $factory, $gate);
+            $crate::__conformance_case!(boundary, check_max_length_event_type_round_trips, $factory, $gate);
+            $crate::__conformance_case!(boundary, check_prefix_stream_ids_isolated, $factory, $gate);
+            $crate::__conformance_case!(boundary, check_large_payload_round_trips, $factory, $gate);
         }
 
         mod conformance_linearizability {
             #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
             use super::*;
 
-            $crate::__conformance_case!(multi_thread: linearizability, check_concurrent_same_stream_single_winner, $factory, $skip);
-            $crate::__conformance_case!(multi_thread: linearizability, check_concurrent_distinct_streams_all_land, $factory, $skip);
-            $crate::__conformance_case!(multi_thread: linearizability, check_wake_after_idle, $factory, $skip);
-            $crate::__conformance_case!(multi_thread: linearizability, check_caught_up_boundary_race, $factory, $skip);
+            $crate::__conformance_case!(multi_thread: linearizability, check_concurrent_same_stream_single_winner, $factory, $gate);
+            $crate::__conformance_case!(multi_thread: linearizability, check_concurrent_distinct_streams_all_land, $factory, $gate);
+            $crate::__conformance_case!(multi_thread: linearizability, check_wake_after_idle, $factory, $gate);
+            $crate::__conformance_case!(multi_thread: linearizability, check_caught_up_boundary_race, $factory, $gate);
         }
     };
 }
@@ -554,9 +571,9 @@ macro_rules! conformance {
 #[macro_export]
 macro_rules! conformance_atomic_append {
     (factory: $factory:expr $(,)?) => {
-        $crate::conformance_atomic_append! { factory: $factory, skip_unless: || true }
+        $crate::conformance_atomic_append! { factory: $factory, gate: || $crate::Gate::Run }
     };
-    (factory: $factory:expr, skip_unless: $skip:expr $(,)?) => {
+    (factory: $factory:expr, gate: $gate:expr $(,)?) => {
         mod conformance_atomic {
             #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
             use super::*;
@@ -565,21 +582,21 @@ macro_rules! conformance_atomic_append {
                 atomic,
                 check_atomic_multi_stream_commits_all,
                 $factory,
-                $skip
+                $gate
             );
-            $crate::__conformance_case!(atomic, check_atomic_conflict_aborts_all, $factory, $skip);
-            $crate::__conformance_case!(atomic, check_atomic_empty_batch_is_noop, $factory, $skip);
+            $crate::__conformance_case!(atomic, check_atomic_conflict_aborts_all, $factory, $gate);
+            $crate::__conformance_case!(atomic, check_atomic_empty_batch_is_noop, $factory, $gate);
             $crate::__conformance_case!(
                 atomic,
                 check_atomic_duplicate_targets_reject_all,
                 $factory,
-                $skip
+                $gate
             );
             $crate::__conformance_case!(
                 atomic,
                 check_atomic_malformed_runs_reject_all,
                 $factory,
-                $skip
+                $gate
             );
         }
     };
@@ -606,16 +623,16 @@ macro_rules! conformance_atomic_append {
 #[macro_export]
 macro_rules! conformance_snapshot {
     (factory: $factory:expr, positions: ($p1:expr, $p2:expr), extremes: ($pmin:expr, $pmax:expr) $(,)?) => {
-        $crate::conformance_snapshot! { factory: $factory, positions: ($p1, $p2), extremes: ($pmin, $pmax), skip_unless: || true }
+        $crate::conformance_snapshot! { factory: $factory, positions: ($p1, $p2), extremes: ($pmin, $pmax), gate: || $crate::Gate::Run }
     };
-    (factory: $factory:expr, positions: ($p1:expr, $p2:expr), extremes: ($pmin:expr, $pmax:expr), skip_unless: $skip:expr $(,)?) => {
+    (factory: $factory:expr, positions: ($p1:expr, $p2:expr), extremes: ($pmin:expr, $pmax:expr), gate: $gate:expr $(,)?) => {
         mod conformance_snapshot {
             #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
             use super::*;
 
             #[tokio::test]
             async fn check_snapshot_absent_then_commit_then_found() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::snapshot::check_snapshot_absent_then_commit_then_found(&$factory, $p1, $p2)
@@ -623,28 +640,28 @@ macro_rules! conformance_snapshot {
             }
             #[tokio::test]
             async fn check_snapshot_stale_on_schema_change() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::snapshot::check_snapshot_stale_on_schema_change(&$factory, $p1, $p2).await;
             }
             #[tokio::test]
             async fn check_snapshot_overwrite_latest_wins() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::snapshot::check_snapshot_overwrite_latest_wins(&$factory, $p1, $p2).await;
             }
             #[tokio::test]
             async fn check_snapshot_empty_state_round_trips() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::snapshot::check_snapshot_empty_state_round_trips(&$factory, $p1, $p2).await;
             }
             #[tokio::test]
             async fn check_snapshot_extreme_positions_round_trip() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::snapshot::check_snapshot_extreme_positions_round_trip(
@@ -679,23 +696,23 @@ macro_rules! conformance_snapshot {
 #[macro_export]
 macro_rules! conformance_lifecycle {
     (open: $open:expr, reopen: $reopen:expr $(,)?) => {
-        $crate::conformance_lifecycle! { open: $open, reopen: $reopen, skip_unless: || true }
+        $crate::conformance_lifecycle! { open: $open, reopen: $reopen, gate: || $crate::Gate::Run }
     };
-    (open: $open:expr, reopen: $reopen:expr, skip_unless: $skip:expr $(,)?) => {
+    (open: $open:expr, reopen: $reopen:expr, gate: $gate:expr $(,)?) => {
         mod conformance_lifecycle {
             #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
             use super::*;
 
             #[tokio::test]
             async fn check_reopen_preserves_events() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::lifecycle::check_reopen_preserves_events(&$open, &$reopen).await;
             }
             #[tokio::test]
             async fn check_reopen_preserves_position_watermark() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::lifecycle::check_reopen_preserves_position_watermark(&$open, &$reopen)
@@ -703,14 +720,14 @@ macro_rules! conformance_lifecycle {
             }
             #[tokio::test]
             async fn check_reopen_conflict_state_intact() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::lifecycle::check_reopen_conflict_state_intact(&$open, &$reopen).await;
             }
             #[tokio::test]
             async fn check_reopen_subscription_catches_up() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::lifecycle::check_reopen_subscription_catches_up(&$open, &$reopen).await;
@@ -724,17 +741,17 @@ macro_rules! conformance_lifecycle {
 #[macro_export]
 macro_rules! conformance_command_inbox {
     (factory: $factory:expr $(,)?) => {
-        $crate::conformance_command_inbox! { factory: $factory, skip_unless: || true }
+        $crate::conformance_command_inbox! { factory: $factory, gate: || $crate::Gate::Run }
     };
-    (factory: $factory:expr, skip_unless: $skip:expr $(,)?) => {
+    (factory: $factory:expr, gate: $gate:expr $(,)?) => {
         mod conformance_command_inbox {
             #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
             use super::*;
-            $crate::__conformance_case!(inbox, stale_owner, $factory, $skip);
-            $crate::__conformance_case!(inbox, recover_original, $factory, $skip);
-            $crate::__conformance_case!(multi_thread: inbox, concurrent_duplicates, $factory, $skip);
-            $crate::__conformance_case!(multi_thread: inbox, transfer_race, $factory, $skip);
-            $crate::__conformance_case!(inbox, eventless_and_unrecorded, $factory, $skip);
+            $crate::__conformance_case!(inbox, stale_owner, $factory, $gate);
+            $crate::__conformance_case!(inbox, recover_original, $factory, $gate);
+            $crate::__conformance_case!(multi_thread: inbox, concurrent_duplicates, $factory, $gate);
+            $crate::__conformance_case!(multi_thread: inbox, transfer_race, $factory, $gate);
+            $crate::__conformance_case!(inbox, eventless_and_unrecorded, $factory, $gate);
         }
     };
 }
@@ -743,17 +760,17 @@ macro_rules! conformance_command_inbox {
 #[macro_export]
 macro_rules! conformance_policy_inbox {
     (factory: $factory:expr $(,)?) => {
-        $crate::conformance_policy_inbox! { factory: $factory, skip_unless: || true }
+        $crate::conformance_policy_inbox! { factory: $factory, gate: || $crate::Gate::Run }
     };
-    (factory: $factory:expr, skip_unless: $skip:expr $(,)?) => {
+    (factory: $factory:expr, gate: $gate:expr $(,)?) => {
         mod conformance_policy_inbox {
             #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
             use super::*;
-            $crate::__conformance_case!(policy, replacement_order, $factory, $skip);
-            $crate::__conformance_case!(policy, omitted_and_retained, $factory, $skip);
-            $crate::__conformance_case!(policy, fences, $factory, $skip);
-            $crate::__conformance_case!(policy, observations, $factory, $skip);
-            $crate::__conformance_case!(multi_thread: policy, compare_race, $factory, $skip);
+            $crate::__conformance_case!(policy, replacement_order, $factory, $gate);
+            $crate::__conformance_case!(policy, omitted_and_retained, $factory, $gate);
+            $crate::__conformance_case!(policy, fences, $factory, $gate);
+            $crate::__conformance_case!(policy, observations, $factory, $gate);
+            $crate::__conformance_case!(multi_thread: policy, compare_race, $factory, $gate);
         }
     };
 }
@@ -763,9 +780,9 @@ macro_rules! conformance_policy_inbox {
 #[macro_export]
 macro_rules! conformance_state_table {
     (factory: $factory:expr $(,)?) => {
-        $crate::conformance_state_table! { factory: $factory, skip_unless: || true }
+        $crate::conformance_state_table! { factory: $factory, gate: || $crate::Gate::Run }
     };
-    (factory: $factory:expr, skip_unless: $skip:expr $(,)?) => {
+    (factory: $factory:expr, gate: $gate:expr $(,)?) => {
         mod conformance_state_table {
             #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
             use super::*;
@@ -774,49 +791,103 @@ macro_rules! conformance_state_table {
                 table,
                 put_get_delete_and_table_isolation,
                 $factory,
-                $skip
+                $gate
             );
             $crate::__conformance_case!(
                 table,
                 aba_monotonic_revisions_across_delete_and_tables,
                 $factory,
-                $skip
+                $gate
             );
             $crate::__conformance_case!(
                 table,
                 preconditions_absent_present_revision_and_rollback,
                 $factory,
-                $skip
+                $gate
             );
             $crate::__conformance_case!(
                 table,
                 intra_batch_sequential_aliasing,
                 $factory,
-                $skip
+                $gate
             );
             $crate::__conformance_case!(
                 table,
                 lexicographic_range_prefix_and_paging,
                 $factory,
-                $skip
+                $gate
             );
             $crate::__conformance_case!(
                 table,
                 expiry_index_ordering_cursor_and_cleanup,
                 $factory,
-                $skip
+                $gate
             );
             $crate::__conformance_case!(
                 table,
                 defensive_boundaries_table_id_and_entry_too_large,
                 $factory,
-                $skip
+                $gate
             );
             $crate::__conformance_case!(
                 multi_thread: table,
                 concurrent_absent_and_cas_linearizability,
                 $factory,
-                $skip
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_conditions,
+                absent_or_expired_holds_on_absent_row,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_conditions,
+                absent_or_expired_boundary,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_conditions,
+                absent_or_expired_conflicts_on_unexpiring_row,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_conditions,
+                absent_or_expired_put_takes_fresh_revision,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_conditions,
+                renewed_row_defeats_stale_sweeper_delete,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_conditions,
+                is_expired_at_agrees_with_scan_expired,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_conditions,
+                every_failed_precondition_is_reported,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_conditions,
+                rejected_changes_nothing,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                multi_thread: table_conditions,
+                concurrent_absent_or_expired_admits_exactly_one,
+                $factory,
+                $gate
             );
         }
     };
@@ -831,17 +902,17 @@ macro_rules! conformance_atomic_projection {
         $crate::conformance_atomic_projection! {
             factory: $factory,
             positions: ($p1, $p2),
-            skip_unless: || true,
+            gate: || $crate::Gate::Run,
         }
     };
-    (factory: $factory:expr, positions: ($p1:expr, $p2:expr), skip_unless: $skip:expr $(,)?) => {
+    (factory: $factory:expr, positions: ($p1:expr, $p2:expr), gate: $gate:expr $(,)?) => {
         mod conformance_atomic_projection {
             #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
             use super::*;
 
             #[tokio::test]
             async fn atomic_commit_and_rollback_on_checkpoint_or_table_rejection() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::table::atomic_commit_and_rollback_on_checkpoint_or_table_rejection(
@@ -852,7 +923,7 @@ macro_rules! conformance_atomic_projection {
 
             #[tokio::test]
             async fn rebuild_clears_tables_before_evaluating_preconditions() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::table::rebuild_clears_tables_before_evaluating_preconditions(
@@ -863,7 +934,7 @@ macro_rules! conformance_atomic_projection {
 
             #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
             async fn concurrent_atomic_checkpoint_and_table_readers() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::table::concurrent_atomic_checkpoint_and_table_readers(&$factory, $p1, $p2)
@@ -878,19 +949,19 @@ macro_rules! conformance_atomic_projection {
 #[macro_export]
 macro_rules! conformance_all_watermark {
     (factory: $factory:expr $(,)?) => {
-        $crate::conformance_all_watermark! { factory: $factory, skip_unless: || true }
+        $crate::conformance_all_watermark! { factory: $factory, gate: || $crate::Gate::Run }
     };
-    (factory: $factory:expr, skip_unless: $skip:expr $(,)?) => {
+    (factory: $factory:expr, gate: $gate:expr $(,)?) => {
         mod conformance_all_watermark {
             #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
             use super::*;
 
-            $crate::__conformance_case!(table, empty_and_monotonic_readable_head, $factory, $skip);
+            $crate::__conformance_case!(table, empty_and_monotonic_readable_head, $factory, $gate);
             $crate::__conformance_case!(
                 multi_thread: table,
                 concurrent_appends_never_appear_at_or_below_settled_head,
                 $factory,
-                $skip
+                $gate
             );
         }
     };
@@ -903,17 +974,17 @@ macro_rules! conformance_state_table_lifecycle {
         $crate::conformance_state_table_lifecycle! {
             open: $open,
             reopen: $reopen,
-            skip_unless: || true,
+            gate: || $crate::Gate::Run,
         }
     };
-    (open: $open:expr, reopen: $reopen:expr, skip_unless: $skip:expr $(,)?) => {
+    (open: $open:expr, reopen: $reopen:expr, gate: $gate:expr $(,)?) => {
         mod conformance_state_table_lifecycle {
             #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
             use super::*;
 
             #[tokio::test]
             async fn reopen_preserves_table_entries_and_expiry_index() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::table::reopen_preserves_table_entries_and_expiry_index(&$open, &$reopen)
@@ -922,11 +993,178 @@ macro_rules! conformance_state_table_lifecycle {
 
             #[tokio::test]
             async fn reopen_preserves_revision_watermark_after_delete() {
-                if !($skip)() {
+                if ($gate)() == $crate::Gate::Skip {
                     return;
                 }
                 $crate::table::reopen_preserves_revision_watermark_after_delete(&$open, &$reopen)
                     .await;
+            }
+        }
+    };
+}
+
+/// Run the multi-table commit contract
+/// ([`commit_table_batches`](mnesis_store::table::StateTableStore::commit_table_batches))
+/// against a fresh store per case. `positions` are two ascending sample
+/// positions of a checkpoint type the store supports.
+#[macro_export]
+macro_rules! conformance_table_batches {
+    (factory: $factory:expr, positions: ($p1:expr, $p2:expr) $(,)?) => {
+        $crate::conformance_table_batches! {
+            factory: $factory,
+            positions: ($p1, $p2),
+            gate: || $crate::Gate::Run,
+        }
+    };
+    (factory: $factory:expr, positions: ($p1:expr, $p2:expr), gate: $gate:expr $(,)?) => {
+        mod conformance_table_batches {
+            #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
+            use super::*;
+
+            $crate::__conformance_case!(
+                table_batches,
+                batches_commit_atomically_across_tables,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_batches,
+                batches_return_one_result_per_input_in_order,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_batches,
+                duplicate_table_is_rejected_before_any_write,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_batches,
+                empty_slice_is_a_no_op,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_batches,
+                batches_see_pre_commit_state_only,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                multi_thread: table_batches,
+                opposite_table_orders_commit_without_deadlock,
+                $factory,
+                $gate
+            );
+
+            #[tokio::test]
+            async fn batches_and_checkpoint_commit_share_one_revision_sequence() {
+                if ($gate)() == $crate::Gate::Skip {
+                    return;
+                }
+                $crate::table_batches::batches_and_checkpoint_commit_share_one_revision_sequence(
+                    &$factory, $p1, $p2,
+                )
+                .await;
+            }
+        }
+    };
+}
+
+/// Run the commit-certainty contract (feature `snapshot`): what an adapter
+/// calls `NotApplied` changed nothing and can be repeated.
+///
+/// `open` is the usual factory. `close` stops the store and hands back a handle
+/// whose calls fail; `reopen` returns a working store over the same storage.
+/// Both are `Fn(S, C) -> Fut<Output = (S, C)>`. `answers_after_close` names the
+/// calls the closed handle still answers, so an exemption is visible: a listed
+/// call that fails is an error too. The names are those of the store methods,
+/// plus `open_stream` for the first item of a stream opened before the close.
+///
+/// ```ignore
+/// mnesis_store_testing::conformance_commit_certainty! {
+///     open: open_fresh,
+///     close: |store, pool: PgPool| async move { pool.close().await; (store, pool) },
+///     reopen: |_closed, _pool| open_existing(),
+///     answers_after_close: &["register"],
+///     positions: (first, second),
+/// }
+/// ```
+#[cfg(feature = "snapshot")]
+#[macro_export]
+macro_rules! conformance_commit_certainty {
+    (open: $open:expr, close: $close:expr, reopen: $reopen:expr, answers_after_close: $answers:expr, positions: ($p1:expr, $p2:expr) $(,)?) => {
+        $crate::conformance_commit_certainty! {
+            open: $open,
+            close: $close,
+            reopen: $reopen,
+            answers_after_close: $answers,
+            positions: ($p1, $p2),
+            gate: || $crate::Gate::Run,
+        }
+    };
+    (open: $open:expr, close: $close:expr, reopen: $reopen:expr, answers_after_close: $answers:expr, positions: ($p1:expr, $p2:expr), gate: $gate:expr $(,)?) => {
+        mod conformance_commit_certainty {
+            #[allow(clippy::wildcard_imports, reason = "re-import the invocation scope")]
+            use super::*;
+
+            #[tokio::test]
+            async fn closed_store_reports_not_applied() {
+                if ($gate)() == $crate::Gate::Skip {
+                    return;
+                }
+                $crate::certainty::closed_store_reports_not_applied(
+                    &$open,
+                    &$close,
+                    $answers,
+                    ($p1, $p2),
+                )
+                .await;
+            }
+
+            #[tokio::test]
+            async fn not_applied_changes_nothing() {
+                if ($gate)() == $crate::Gate::Skip {
+                    return;
+                }
+                $crate::certainty::not_applied_changes_nothing(
+                    &$open,
+                    &$close,
+                    &$reopen,
+                    $answers,
+                    ($p1, $p2),
+                )
+                .await;
+            }
+
+            #[tokio::test]
+            async fn not_applied_call_succeeds_when_repeated() {
+                if ($gate)() == $crate::Gate::Skip {
+                    return;
+                }
+                $crate::certainty::not_applied_call_succeeds_when_repeated(
+                    &$open,
+                    &$close,
+                    &$reopen,
+                    $answers,
+                    ($p1, $p2),
+                )
+                .await;
+            }
+
+            #[tokio::test]
+            async fn closed_store_reads_report_not_applied() {
+                if ($gate)() == $crate::Gate::Skip {
+                    return;
+                }
+                $crate::certainty::closed_store_reads_report_not_applied(
+                    &$open,
+                    &$close,
+                    $answers,
+                    ($p1, $p2),
+                )
+                .await;
             }
         }
     };

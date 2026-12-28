@@ -6,6 +6,12 @@
     reason = "native diagnostics assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +23,7 @@ use mnesis_store::wake::{WakeRegistration, WakeSource};
 use mnesis_store::{AppendError, PendingBatch, RawEventStore, StreamKey, pending_envelope};
 use parking_lot::Mutex;
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgConnectOptions;
 use tokio::task::yield_now;
 use tokio::time::timeout;
 use tracing::field::{Field, Visit};
@@ -97,7 +103,7 @@ async fn open(url: &str) -> (PostgresStore, PgPool, i32) {
         .parse::<PgConnectOptions>()
         .unwrap()
         .application_name("mnesis-diagnostics");
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(4)
         .connect_with(options)
         .await
@@ -128,7 +134,7 @@ async fn open(url: &str) -> (PostgresStore, PgPool, i32) {
 
 #[tokio::test]
 async fn actual_listener_scan_and_commit_work_emit_bounded_operational_fields() {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
+    let Some(url) = database::url() else {
         return;
     };
     let records = Records::default();

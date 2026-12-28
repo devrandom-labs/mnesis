@@ -75,6 +75,7 @@ jobs:
               -w -o "-h '' -k $task_pg_socket" start
             createdb -h "$task_pg_socket" -U "$task_pg_user" "$task_pg_database"
             export DATABASE_URL="postgres:///$task_pg_database?host=$task_pg_socket&user=$task_pg_user"
+            export MNESIS_REQUIRE_DATABASE=1
             # Direct binary avoids a personal Cargo plugin shadowing Nix's tool.
             # Native fixtures share tables and must run serially in each mutant.
             cargo-mutants mutants \

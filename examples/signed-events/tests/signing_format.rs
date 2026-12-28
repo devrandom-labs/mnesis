@@ -11,7 +11,8 @@ use mnesis_example_signed_events::domain::{
 use mnesis_example_signed_events::projection::{RegisterProjector, ViewError};
 use mnesis_fjall::FjallStore;
 use mnesis_store::{
-    PendingBatch, Projector, RawEventStore, Repository, StoreError, StreamKey, pending_envelope,
+    PendingBatch, Projector, RawEventStore, Repository, RepositoryError, StreamKey,
+    pending_envelope,
 };
 use proptest::prelude::{ProptestConfig, any, proptest};
 use proptest::test_runner::RngSeed;
@@ -275,7 +276,7 @@ async fn legacy_rows_survive_reopen_and_rejected_typed_load_unchanged() {
         .into_store();
     let repository = reopened.repository::<SignedRegister>().json().build();
     let error = repository.load(id).await.err().unwrap();
-    let StoreError::Decode(decode_error) = error else {
+    let RepositoryError::Decode(decode_error) = error else {
         unreachable!("legacy data must fail decoding");
     };
     assert_eq!(decode_error.classify(), serde_json::error::Category::Data);

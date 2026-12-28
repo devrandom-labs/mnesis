@@ -13,7 +13,7 @@ use core::num::{NonZeroU32, NonZeroU64};
 use fjall::config::{BlockSizePolicy, BloomConstructionPolicy, FilterPolicy, FilterPolicyEntry};
 use fjall::{KeyspaceCreateOptions, SingleWriterTxDatabase};
 use mnesis::Version;
-use mnesis_fjall::{AllIndex, Durability, FjallError, FjallStore, GlobalSeq};
+use mnesis_fjall::{AllIndex, Durability, FjallError, FjallStore, GlobalSeq, StateTableMemory};
 use mnesis_store::checkpoint::{
     CheckpointHydrated, CheckpointMode, CheckpointStore, CheckpointWrite,
 };
@@ -21,8 +21,8 @@ use mnesis_store::envelope::pending_envelope;
 use mnesis_store::store::{AllWatermarkStore, RawEventStore, Store};
 use mnesis_store::table::{
     AtomicCheckpointError, AtomicProjectionStore, ExpectedEntry, ExpiredCursor, ExpiryTick,
-    MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, ScanLimit, ScopedTableBatch, StateTableStore, TableBatch,
-    TableError, TableIdError, TableKey, TableRange, TableRejection,
+    KeyConflict, MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, ScanLimit, ScopedTableBatch, StateTableStore,
+    TableBatch, TableBatchesError, TableError, TableIdError, TableKey, TableRange, TableRejection,
 };
 use mnesis_store::{PendingBatch, StreamKey};
 use std::path::Path;
@@ -268,7 +268,7 @@ async fn verify_aba_after_empty_reopen(
             .commit_table_batch(table, &stale_cas.build().unwrap())
             .await,
         Err(TableError::Rejected(TableRejection::Conflict {
-            actual: None,
+            first: KeyConflict { actual: None, .. },
             ..
         }))
     ));
@@ -291,7 +291,7 @@ async fn verify_aba_after_empty_reopen(
             .commit_table_batch(table, &stale_on_live.build().unwrap())
             .await,
         Err(TableError::Rejected(TableRejection::Conflict {
-            actual: Some(actual),
+            first: KeyConflict { actual: Some(actual), .. },
             ..
         })) if actual == rev2
     ));
@@ -571,7 +571,9 @@ async fn projection_key_limits_forwarding_wrappers_and_outstanding_handle_guard(
             .await;
         assert!(matches!(
             res,
-            Err(AtomicCheckpointError::Store(FjallError::InvalidKey { .. }))
+            Err(AtomicCheckpointError::Tables(TableBatchesError::Store(
+                FjallError::InvalidKey { .. }
+            )))
         ));
     }
 
@@ -592,10 +594,12 @@ async fn projection_key_limits_forwarding_wrappers_and_outstanding_handle_guard(
         .await;
     assert!(matches!(
         bad_clear,
-        Err(AtomicCheckpointError::TableRejected {
-            rejection: TableRejection::InvalidTableId(TableIdError::TooLong { .. }),
-            ..
-        })
+        Err(AtomicCheckpointError::Tables(
+            TableBatchesError::TableRejected {
+                rejection: TableRejection::InvalidTableId(TableIdError::TooLong { .. }),
+                ..
+            }
+        ))
     ));
 
     verify_forwarding_and_outstanding_handles(store).await;
@@ -1024,4 +1028,65 @@ async fn new_state_expiry_keyspace_persists_range_scan_options() {
         kv.get(b"leveled_target_size".as_slice()).map(Vec::as_slice),
         Some((2_u64 * 1_024 * 1_024).to_le_bytes().as_slice())
     );
+}
+
+/// Write 12 MiB of incompressible rows and return the flushed `SSTable` count.
+/// 12 MiB is above `compact`'s 8 MiB row memtable and below `standard`'s 64 MiB.
+async fn sstables_after_12_mib(memory: StateTableMemory) -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("db");
+    let store = FjallStore::builder(&db_path)
+        .state_table_memory(memory)
+        .durability(Durability::Buffered)
+        .open()
+        .unwrap();
+    for ordinal in 0..12_u64 {
+        let value = incompressible_bytes(1_024 * 1_024, 0xBEEF_0000_0000_0000 ^ ordinal);
+        let mut row = TableBatch::builder();
+        row.put(tk(&ordinal.to_be_bytes()), Bytes::from(value), None);
+        store
+            .commit_table_batch(&sk(b"rows"), &row.build().unwrap())
+            .await
+            .unwrap();
+    }
+    let (files, _) = wait_for_user_sstable_flush(&db_path.join("keyspaces")).await;
+    store.close().await.unwrap();
+    files
+}
+
+#[tokio::test]
+async fn memory_preset_sets_the_row_memtable_of_a_new_database() {
+    assert_eq!(sstables_after_12_mib(StateTableMemory::standard()).await, 0);
+    assert!(sstables_after_12_mib(StateTableMemory::compact()).await >= 1);
+}
+
+#[tokio::test]
+async fn existing_database_reopens_under_every_memory_preset() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("db");
+    let table = sk(b"kept");
+    let created = FjallStore::builder(&db_path)
+        .state_table_memory(StateTableMemory::churn())
+        .open()
+        .unwrap();
+    created
+        .commit_table_batch(&table, &put_batch(&tk(b"k"), b"v", Some(1)))
+        .await
+        .unwrap();
+    created.close().await.unwrap();
+    for memory in [
+        StateTableMemory::standard(),
+        StateTableMemory::compact(),
+        StateTableMemory::churn(),
+    ] {
+        let reopened = FjallStore::builder(&db_path)
+            .state_table_memory(memory)
+            .open()
+            .unwrap();
+        assert_eq!(
+            expired_values(&reopened, &table, 1).await,
+            [Bytes::from_static(b"v")]
+        );
+        reopened.close().await.unwrap();
+    }
 }

@@ -65,6 +65,32 @@ MSRV **1.99** (pinned stable, no nightly). `mnesis-store` is part of the **1.0 t
 
 Licensed under your choice of [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE).
 
+### What a failed call proves
+
+Adapters implement `StoreError::provenance()` for their error type. The error
+enums (`AppendError`, `CheckpointError`, `InboxError`, `TableError`,
+`TableBatchesError`) carry the answer as a variant:
+
+- `NotApplied`: the call changed nothing and its cause can pass by itself, such
+  as an exhausted pool. The same call can be repeated.
+- `Store`: no such promise. A write may have landed, or the failure is lasting.
+  Reload saved state before deciding.
+
+A caller that gives up waiting learns nothing: only an error the store returned
+can be `NotApplied`.
+
+### State tables
+
+`StateTableStore` keeps revisioned rows whose writes carry preconditions. A
+rejected batch changes nothing and names every failed precondition
+(`TableRejection::conflicts`). `ExpectedEntry::AbsentOrExpired(tick)` admits a
+missing row or one whose expiry is at or before `tick`, the same boundary
+`scan_expired_entries` and `TableEntry::is_expired_at` use.
+
+`commit_table_batches` commits batches for several tables atomically and returns
+one result per table. `point_lock_keys` is the largest number of distinct keys
+one batch can name before the adapter locks more than those keys.
+
 ### Import routing
 
 Within one import request, every section must route to a distinct target stream

@@ -31,12 +31,12 @@ use mnesis::{ErrorId, Version};
 use mnesis_inmemory::InMemoryStore;
 use mnesis_inmemory::InMemoryStoreError;
 use mnesis_store::PendingBatch;
-use mnesis_store::error::StoreError;
+use mnesis_store::error::RepositoryError;
 use mnesis_store::pending_envelope;
 use mnesis_store::store::RawEventStore;
 
-/// Concrete `StoreError` for tests using `InMemoryStore` with no codec/upcaster.
-type TestStoreError = StoreError<InMemoryStoreError, std::io::Error, std::io::Error>;
+/// Concrete `RepositoryError` for tests using `InMemoryStore` with no codec/upcaster.
+type TestStoreError = RepositoryError<InMemoryStoreError, std::io::Error, std::io::Error>;
 
 fn label(s: &str) -> ErrorId {
     ErrorId::from_display(&s)
@@ -148,18 +148,18 @@ async fn h5_append_with_duplicate_versions() {
 }
 
 // =============================================================================
-// H4: StoreError has concrete typed errors — no heap allocation
+// H4: RepositoryError has concrete typed errors — no heap allocation
 // =============================================================================
 
 #[test]
 fn h4_store_error_size() {
-    // Document the size of StoreError for IoT awareness.
+    // Document the size of RepositoryError for IoT awareness.
     // With concrete types, no Box<dyn Error> heap allocation on error paths.
     let size = std::mem::size_of::<TestStoreError>();
     // This should be reasonable — if it's too large, consider boxing the whole error
     assert!(
         size <= 256,
-        "StoreError is {size} bytes — too large for stack on constrained devices"
+        "RepositoryError is {size} bytes — too large for stack on constrained devices"
     );
 }
 
@@ -278,28 +278,28 @@ async fn streams_are_isolated() {
 }
 
 // =============================================================================
-// L: StoreError variant exhaustiveness
+// L: RepositoryError variant exhaustiveness
 // =============================================================================
 
 #[test]
 fn store_error_variants_are_known() {
-    let err: TestStoreError = StoreError::StreamNotFound {
+    let err: TestStoreError = RepositoryError::StreamNotFound {
         stream_id: label("test"),
     };
-    // StoreError is #[non_exhaustive] at the 1.0 freeze (#209), so a separate
+    // RepositoryError is #[non_exhaustive] at the 1.0 freeze (#209), so a separate
     // test crate cannot match it exhaustively — the `_` arm covers the open
     // tail. This trades the old compile-time exhaustiveness guard for the
     // non_exhaustive contract (new error variants are a minor, not major, bump).
     match err {
-        StoreError::Conflict { .. } => {}
-        StoreError::StreamNotFound { .. } => {}
-        StoreError::Encode(_) => {}
-        StoreError::Decode(_) => {}
-        StoreError::Adapter(_) => {}
-        StoreError::Kernel(_) => {}
-        StoreError::VersionOverflow => {}
-        StoreError::EnvelopeSynthesis(_) => {}
-        StoreError::Envelope(_) => {}
+        RepositoryError::Conflict { .. } => {}
+        RepositoryError::StreamNotFound { .. } => {}
+        RepositoryError::Encode(_) => {}
+        RepositoryError::Decode(_) => {}
+        RepositoryError::Adapter(_) => {}
+        RepositoryError::Kernel(_) => {}
+        RepositoryError::VersionOverflow => {}
+        RepositoryError::EnvelopeSynthesis(_) => {}
+        RepositoryError::Envelope(_) => {}
         _ => {}
     }
 }

@@ -19,12 +19,13 @@ use mnesis_store::checkpoint::{
 use mnesis_store::envelope::PersistedEnvelope;
 use mnesis_store::store::{AllWatermarkStore, RawEventStore};
 use mnesis_store::table::{
-    AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, ExpectedEntry, ExpiredCursor,
-    ExpiredPage, ExpiryTick, ScanLimit, ScopedTableBatch, StateTableStore, TableBatch, TableEntry,
-    TableError, TableKey, TableMutation, TablePage, TableRange, TableRejection,
+    AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, EntryHead, ExpectedEntry,
+    ExpiredCursor, ExpiredPage, ExpiryTick, ScanLimit, ScopedTableBatch, StateTableStore,
+    TableBatch, TableBatchBuilder, TableBatchesError, TableEntry, TableError, TableKey,
+    TableMutation, TablePage, TableRange, TableRejection, check_all,
 };
 use mnesis_store::{AppendError, PendingBatch, StreamKey, Version};
-use mnesis_store_testing::table;
+use mnesis_store_testing::{table, table_batches, table_conditions};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 
 #[derive(Clone, Copy)]
@@ -41,6 +42,43 @@ enum Fault {
     UnsettledConcurrentHead,
     UnsortedCrossTableLocks,
     BulkSkipsPerKeyExclusion,
+    TablesOneByOne,
+    ExclusiveExpiryBoundary,
+    FirstConflictOnly,
+}
+
+/// `batch` as an adapter reads it when it takes a row to expire after its tick
+/// instead of at it.
+fn with_exclusive_boundary(batch: &TableBatch) -> TableBatch {
+    let mut shifted = TableBatch::builder();
+    for condition in batch.conditions() {
+        let expected = match condition.expected {
+            ExpectedEntry::AbsentOrExpired(as_of) => as_of
+                .as_raw()
+                .checked_sub(1)
+                .map_or(ExpectedEntry::Absent, |before| {
+                    ExpectedEntry::AbsentOrExpired(ExpiryTick::from_raw(before))
+                }),
+            other => other,
+        };
+        shifted.expect(condition.key.clone(), expected);
+    }
+    copy_mutations(batch, &mut shifted);
+    shifted.build().unwrap()
+}
+
+fn copy_mutations(batch: &TableBatch, target: &mut TableBatchBuilder) {
+    for mutation in batch.mutations() {
+        match mutation {
+            TableMutation::Put {
+                key,
+                value,
+                expires_at,
+            } => target.put(key.clone(), Bytes::clone(value), *expires_at),
+            TableMutation::Delete { key } => target.delete(key.clone()),
+            TableMutation::DeleteRange { range } => target.delete_range(range.clone()),
+        };
+    }
 }
 
 type LockMap<K> = Mutex<HashMap<K, Arc<Mutex<()>>>>;
@@ -153,44 +191,19 @@ impl BrokenTableStore {
         table: &impl Id,
         batch: &TableBatch,
     ) -> Result<CommittedBatch, TableError<<InMemoryStore as StateTableStore>::Error>> {
-        for cond in batch.conditions() {
-            let actual = self
-                .inner
-                .get_entry(table, &cond.key)
-                .await?
-                .map(|e| e.revision);
-            let ok = match cond.expected {
-                ExpectedEntry::Absent => actual.is_none(),
-                ExpectedEntry::Present => actual.is_some(),
-                ExpectedEntry::Revision(r) => actual == Some(r),
-            };
-            if !ok {
-                return Err(TableError::Rejected(TableRejection::Conflict {
-                    key: cond.key.clone(),
-                    expected: cond.expected,
-                    actual,
-                }));
+        let mut current: HashMap<TableKey, EntryHead> = HashMap::new();
+        for condition in batch.conditions() {
+            if let Some(row) = self.inner.get_entry(table, &condition.key).await? {
+                current.insert(condition.key.clone(), row.head());
             }
         }
+        check_all(batch.conditions(), |key| {
+            Ok::<_, TableRejection>(current.get(key).copied())
+        })
+        .map_err(TableError::Rejected)?;
         tokio::time::sleep(Duration::from_millis(2)).await;
         let mut unconditional = TableBatch::builder();
-        for mutation in batch.mutations() {
-            match mutation {
-                TableMutation::Put {
-                    key,
-                    value,
-                    expires_at,
-                } => {
-                    unconditional.put(key.clone(), Bytes::clone(value), *expires_at);
-                }
-                TableMutation::Delete { key } => {
-                    unconditional.delete(key.clone());
-                }
-                TableMutation::DeleteRange { range } => {
-                    unconditional.delete_range(range.clone());
-                }
-            }
-        }
+        copy_mutations(batch, &mut unconditional);
         self.inner
             .commit_table_batch(table, &unconditional.build().unwrap())
             .await
@@ -349,7 +362,26 @@ impl StateTableStore for BrokenTableStore {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }
-        let mut committed = self.inner.commit_table_batch(table, batch).await?;
+        if matches!(self.fault, Fault::ExclusiveExpiryBoundary) {
+            return self
+                .inner
+                .commit_table_batch(table, &with_exclusive_boundary(batch))
+                .await;
+        }
+        let mut committed = self
+            .inner
+            .commit_table_batch(table, batch)
+            .await
+            .map_err(|error| match (self.fault, error) {
+                (
+                    Fault::FirstConflictOnly,
+                    TableError::Rejected(TableRejection::Conflict { first, .. }),
+                ) => TableError::Rejected(TableRejection::Conflict {
+                    first,
+                    rest: Vec::new(),
+                }),
+                (_, other) => other,
+            })?;
         if matches!(self.fault, Fault::CountOverwriteAsDeleted) && committed.last_revision.is_some()
         {
             committed.deleted_entries += 1;
@@ -360,6 +392,20 @@ impl StateTableStore for BrokenTableStore {
             } else if self.saw_delete.load(Ordering::Acquire) && committed.last_revision.is_some() {
                 committed.last_revision = Some(NonZeroU64::MIN);
             }
+        }
+        Ok(committed)
+    }
+
+    async fn commit_table_batches(
+        &self,
+        tables: &[ScopedTableBatch<'_>],
+    ) -> Result<Vec<CommittedBatch>, TableBatchesError<Self::Error>> {
+        if !matches!(self.fault, Fault::TablesOneByOne) {
+            return self.inner.commit_table_batches(tables).await;
+        }
+        let mut committed = Vec::new();
+        for one in tables {
+            committed.extend(self.inner.commit_table_batches(&[*one]).await?);
         }
         Ok(committed)
     }
@@ -560,6 +606,33 @@ async fn rejects_unsorted_cross_table_key_locks_via_deadlock() {
 async fn rejects_bulk_65_batch_that_skips_per_key_exclusion() {
     table::concurrent_absent_and_cas_linearizability(&|| async {
         (BrokenTableStore::new(Fault::BulkSkipsPerKeyExclusion), ())
+    })
+    .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "a rejected table must leave every table unchanged")]
+async fn rejects_tables_committed_one_by_one() {
+    table_batches::batches_commit_atomically_across_tables(&|| async {
+        (BrokenTableStore::new(Fault::TablesOneByOne), ())
+    })
+    .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "AbsentOrExpired(0) must admit a row expiring at 0")]
+async fn rejects_an_exclusive_expiry_boundary() {
+    table_conditions::absent_or_expired_boundary(&|| async {
+        (BrokenTableStore::new(Fault::ExclusiveExpiryBoundary), ())
+    })
+    .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "a conflict must report every failed precondition in condition order")]
+async fn rejects_a_conflict_that_reports_only_its_first_key() {
+    table_conditions::every_failed_precondition_is_reported(&|| async {
+        (BrokenTableStore::new(Fault::FirstConflictOnly), ())
     })
     .await;
 }

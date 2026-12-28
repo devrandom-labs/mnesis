@@ -98,7 +98,7 @@ commit → publish`) compiled verbatim first try — no turbofish, no borrow gym
 unified five error types into one boxed error; the composition surface was solid, and the
 gaps above (findings 1–2) were structural, not ergonomic. Conflict handling at the handler
 was trivial: `CommandRepository::execute` + `ExecuteError::is_conflict()` — the
-anticipated `StoreError<A, C, U>` three-generic pain never materialized. One real DX
+anticipated `RepositoryError<A, C, U>` three-generic pain never materialized. One real DX
 paper-cut: `Repository` must be imported separately for `.load` even with
 `CommandRepository` in scope (supertrait methods don't come along).
 

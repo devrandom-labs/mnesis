@@ -5,6 +5,12 @@
     reason = "native security assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 #[path = "support/cluster.rs"]
 mod cluster;
 
@@ -35,7 +41,7 @@ use mnesis_store::table::{
     ExpiryTick, ScanLimit, StateTableStore, TableBatch, TableKey, TableRange,
 };
 use mnesis_store::{AppendError, PendingBatch, RawEventStore, StreamKey, pending_envelope};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
 use tokio::sync::Barrier;
 use tokio::time::timeout;
@@ -174,7 +180,7 @@ impl Secure {
     }
 
     async fn open(&self) -> (PostgresStore, PgPool) {
-        let pool = PgPoolOptions::new()
+        let pool = limits::pool_options()
             .max_connections(4)
             .connect_with(self.options())
             .await
@@ -190,7 +196,7 @@ impl Secure {
             .database("postgres")
             .username("mnesis")
             .ssl_mode(PgSslMode::Disable);
-        let pool = PgPoolOptions::new()
+        let pool = limits::pool_options()
             .max_connections(4)
             .connect_with(options)
             .await
@@ -244,7 +250,7 @@ fn openssl(cluster: &Cluster, args: &[&str]) {
 
 #[tokio::test]
 async fn verified_tls_runtime_can_open_append_read_close_and_reopen() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let server = Secure::start();
@@ -310,7 +316,7 @@ async fn verified_tls_runtime_can_open_append_read_close_and_reopen() {
 
 #[tokio::test]
 async fn verified_tls_runtime_can_commit_read_and_delete_state_tables_and_await_readable_head() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let server = Secure::start();
@@ -493,7 +499,7 @@ fn redacted(error: &PostgresError) {
 
 #[tokio::test]
 async fn verified_tls_rejects_a_wrong_authority_and_hostname_without_losing_the_cause() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let server = Secure::start();
@@ -536,7 +542,7 @@ async fn verified_tls_rejects_a_wrong_authority_and_hostname_without_losing_the_
 
 #[tokio::test]
 async fn verified_tls_preserves_authentication_errors_and_rejects_plaintext() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let server = Secure::start();
@@ -570,7 +576,7 @@ async fn verified_tls_preserves_authentication_errors_and_rejects_plaintext() {
 
 #[tokio::test]
 async fn verified_tls_runtime_competes_atomically_and_cannot_rewrite_events_or_schema() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let server = Secure::start();
@@ -645,7 +651,7 @@ async fn verified_tls_runtime_competes_atomically_and_cannot_rewrite_events_or_s
 #[cfg(all(feature = "projection", feature = "snapshot"))]
 #[tokio::test]
 async fn verified_tls_runtime_can_update_snapshots_and_checkpoints_then_reopen_exact_pairs() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let server = Secure::start();

@@ -77,7 +77,7 @@ impl Storage {
         let current_version = self
             .partitions
             .read_version(tx, id)
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
         self.stage_append_at(tx, id, (current_version, expected_version), prepared)
     }
 
@@ -103,7 +103,7 @@ impl Storage {
         let current_global = self
             .partitions
             .read_global(tx, id)
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
 
         // Pure plan: encode/stage every event with a running GlobalSeq (the
         // version sequence was just validated by the kernel contract above). The
@@ -126,7 +126,7 @@ impl Storage {
             .set_version(tx, id.as_ref(), planned.new_version);
 
         GlobalSeq::new(planned.ending_global).ok_or_else(|| {
-            AppendError::Store(FjallError::CorruptMeta {
+            AppendError::from_store(FjallError::CorruptMeta {
                 stream_id: ErrorId::from_display(id),
             })
         })
@@ -139,10 +139,12 @@ impl Storage {
 /// 3), and this matches the atomic-append path's handling.
 pub fn append_plan_err(id: &StreamKey, e: &plan::PlanError) -> AppendError<FjallError> {
     match *e {
-        plan::PlanError::VersionOverflow => AppendError::Store(FjallError::VersionOverflow),
-        plan::PlanError::GlobalSeqOverflow => AppendError::Store(FjallError::GlobalSeqOverflow),
+        plan::PlanError::VersionOverflow => AppendError::from_store(FjallError::VersionOverflow),
+        plan::PlanError::GlobalSeqOverflow => {
+            AppendError::from_store(FjallError::GlobalSeqOverflow)
+        }
         plan::PlanError::InvalidInput { version, reason } => {
-            AppendError::Store(FjallError::InvalidInput {
+            AppendError::from_store(FjallError::InvalidInput {
                 stream_id: ErrorId::from_display(id),
                 version,
                 reason,
@@ -163,7 +165,9 @@ fn fjall_validation_err(id: &StreamKey, e: &AppendValidationError) -> AppendErro
             expected,
             actual,
         },
-        AppendValidationError::VersionOverflow => AppendError::Store(FjallError::VersionOverflow),
+        AppendValidationError::VersionOverflow => {
+            AppendError::from_store(FjallError::VersionOverflow)
+        }
     }
 }
 
@@ -185,7 +189,7 @@ impl RawEventStore for Storage {
     ) -> Result<Self::AllPosition, AppendError<Self::Error>> {
         let id_bytes = id.as_ref();
         crate::limits::validate_key(id_bytes, crate::MAX_STREAM_ID_LEN)
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
 
         let prepared = plan::prepare_run(envelopes).map_err(|e| append_plan_err(id, &e))?;
 
@@ -195,7 +199,7 @@ impl RawEventStore for Storage {
 
         // Atomic cross-partition commit.
         tx.commit()
-            .map_err(|e| AppendError::Store(FjallError::Io(e)))?;
+            .map_err(|e| AppendError::from_store(FjallError::Io(e)))?;
 
         // Wake AFTER commit satisfies the selected policy so subscribers read
         // already-visible data. `wake` bumps the per-stream generation AND the

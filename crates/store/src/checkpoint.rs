@@ -7,6 +7,7 @@ use core::num::{NonZeroU32, NonZeroU64};
 
 use mnesis::Id;
 
+use crate::error::{ErrorProvenance, StoreError};
 use crate::store::Store;
 
 /// One atomic checkpoint read, including its revision for a subsequent write.
@@ -104,11 +105,12 @@ impl<S, P: Copy + Ord> CheckpointWrite<'_, S, P> {
 /// record in one transaction or critical section. No unconditional write or
 /// deletion may bypass this contract in the checkpoint namespace.
 ///
-/// An error or a canceled write may have committed. The caller must reload
-/// before continuing; it must not infer an uncommitted outcome from an error.
+/// A canceled write or [`CheckpointError::Store`] may have committed. The
+/// caller must reload before continuing. Only [`CheckpointError::NotApplied`]
+/// and [`CheckpointError::Rejected`] prove that nothing was committed.
 pub trait CheckpointStore<S, P>: Send + Sync {
     /// Adapter-specific read/write failure.
-    type Error: core::error::Error + Send + Sync + 'static;
+    type Error: StoreError;
 
     /// Read one checkpoint, skipping state decoding on a schema mismatch.
     fn hydrate_checkpoint(
@@ -220,10 +222,27 @@ pub enum CheckpointRejection {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CheckpointError<E> {
-    /// Adapter failure; the commit outcome may be uncertain.
+    /// [`ErrorProvenance::NotApplied`]: the call was refused before it ran, or
+    /// its transaction ended without a commit, for a passing cause. The same
+    /// call may be repeated as it is.
+    #[error("checkpoint call was not applied")]
+    NotApplied(#[source] E),
+    /// [`ErrorProvenance::Store`]: a write may have taken effect, or the cause
+    /// is lasting. Reload before another decision.
     #[error("checkpoint storage failed")]
     Store(#[source] E),
     /// The transaction rejected the proposal without changing storage.
     #[error(transparent)]
     Rejected(#[from] CheckpointRejection),
+}
+
+impl<E: StoreError> CheckpointError<E> {
+    /// Wrap an adapter error in the variant its provenance selects.
+    #[must_use]
+    pub fn from_store(error: E) -> Self {
+        match error.provenance() {
+            ErrorProvenance::NotApplied => Self::NotApplied(error),
+            ErrorProvenance::Store => Self::Store(error),
+        }
+    }
 }

@@ -22,9 +22,9 @@ tracing = ["dep:tracing"]
 [dependencies]
 bytes = { workspace = true, features = ["std"] }
 futures = { workspace = true, features = ["std", "async-await", "executor"] }
-mnesis = { version = "0.8.4", path = "../../crates/mnesis" }
-mnesis-store = { version = "0.8.4", path = "../../crates/store", features = ["subscription"] }
-mnesis-wake = { version = "0.8.4", path = "../../crates/wake" }
+mnesis = { version = "0.9.0", path = "../../crates/mnesis" }
+mnesis-store = { version = "0.9.0", path = "../../crates/store", features = ["subscription"] }
+mnesis-wake = { version = "0.9.0", path = "../../crates/wake" }
 sqlx = { workspace = true, features = ["migrate", "tls-rustls-ring-native-roots"] }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
@@ -50,6 +50,11 @@ all-features = true
 
 [[bench]]
 name = "soak"
+harness = false
+required-features = ["projection"]
+
+[[bench]]
+name = "autovacuum"
 harness = false
 required-features = ["projection"]
 

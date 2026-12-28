@@ -16,14 +16,14 @@ categories = ["data-structures"]
 proc-macro = true
 
 [dependencies]
-proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
-quote = "1.0.45"
+proc-macro2 = { version = "1.0.113", features = ["span-locations"] }
+quote = "1.0.47"
 # `full` is load-bearing: the `#[mnesis::aggregate]` / `#[mnesis::transforms]`
 # attribute macros parse `ItemImpl` / `ImplItem` / `ImplItemFn`, all gated behind
 # syn's `full` feature. Omitting it only compiles inside the workspace because
 # feature unification (via workspace-hack) enables `full` transitively; a
 # standalone publish fails without it. Caught by `cargo publish --dry-run` (#280).
-syn = { version = "2.0.117", features = ["extra-traits", "parsing", "derive", "full"] }
+syn = { version = "3.0.11", features = ["extra-traits", "parsing", "derive", "full"] }
 workspace-hack = { version = "0.1.0", path = "../workspace-hack" }
 
 [dev-dependencies]
@@ -35,7 +35,7 @@ proptest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-trybuild = "1"
+trybuild = "1.0.128"
 
 [package.metadata.docs.rs]
 all-features = true

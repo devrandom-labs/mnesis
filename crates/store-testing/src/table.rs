@@ -19,9 +19,9 @@ use mnesis_store::checkpoint::{
 use mnesis_store::store::{AllWatermarkStore, RawEventStore};
 use mnesis_store::table::{
     AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, ExpectedEntry, ExpiredCursor,
-    ExpiryTick, MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, MAX_TABLE_SCAN_BYTES, ScanLimit,
-    ScopedTableBatch, StateTableStore, TableBatch, TableEntry, TableError, TableIdError, TableKey,
-    TableRange, TableRejection,
+    ExpiryTick, KeyConflict, MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, MAX_TABLE_SCAN_BYTES, ScanLimit,
+    ScopedTableBatch, StateTableStore, TableBatch, TableBatchesError, TableEntry, TableError,
+    TableIdError, TableKey, TableRange, TableRejection,
 };
 use mnesis_store::{PendingBatch, PendingEnvelope, StreamKey};
 use tokio::sync::{Barrier, Mutex};
@@ -47,11 +47,11 @@ impl AsRef<[u8]> for SameDisplayId {
     }
 }
 
-fn tkey(raw: &[u8]) -> TableKey {
+pub(crate) fn tkey(raw: &[u8]) -> TableKey {
     TableKey::try_from_slice(raw).expect("valid test TableKey")
 }
 
-fn tid(raw: &[u8]) -> StreamKey {
+pub(crate) fn tid(raw: &[u8]) -> StreamKey {
     StreamKey::from_slice(raw)
 }
 
@@ -59,23 +59,23 @@ fn limit(rows: usize) -> ScanLimit {
     ScanLimit::new(rows).expect("valid test ScanLimit")
 }
 
-const fn tick(raw: u64) -> ExpiryTick {
+pub(crate) const fn tick(raw: u64) -> ExpiryTick {
     ExpiryTick::from_raw(raw)
 }
 
-fn put_batch(key: &[u8], value: Bytes, expires_at: Option<ExpiryTick>) -> TableBatch {
+pub(crate) fn put_batch(key: &[u8], value: Bytes, expires_at: Option<ExpiryTick>) -> TableBatch {
     let mut b = TableBatch::builder();
     b.put(tkey(key), value, expires_at);
     b.build().expect("valid single-put batch")
 }
 
-fn delete_batch(key: &[u8]) -> TableBatch {
+pub(crate) fn delete_batch(key: &[u8]) -> TableBatch {
     let mut b = TableBatch::builder();
     b.delete(tkey(key));
     b.build().expect("valid single-delete batch")
 }
 
-async fn put_one<S: StateTableStore>(
+pub(crate) async fn put_one<S: StateTableStore>(
     store: &S,
     table: &impl Id,
     key: &[u8],
@@ -387,11 +387,10 @@ async fn check_stale_revision_on_deleted_key<S: StateTableStore>(
         .expect_err("deleted key must reject stale revision");
     assert!(matches!(
         err,
-        TableError::Rejected(TableRejection::Conflict {
+        TableError::Rejected(TableRejection::Conflict { first: KeyConflict {
             ref key,
             expected: ExpectedEntry::Revision(exp),
-            actual: None,
-        }) if key == &tkey(b"k") && exp == stale
+            actual: None }, .. }) if key == &tkey(b"k") && exp == stale
     ));
 }
 
@@ -412,11 +411,10 @@ async fn check_stale_revision_on_recreated_key<S: StateTableStore>(
     assert!(
         matches!(
             err,
-            TableError::Rejected(TableRejection::Conflict {
+            TableError::Rejected(TableRejection::Conflict { first: KeyConflict {
                 ref key,
                 expected: ExpectedEntry::Revision(exp),
-                actual: Some(found),
-            }) if key == &tkey(b"k") && exp == stale && found == current
+                actual: Some(found) }, .. }) if key == &tkey(b"k") && exp == stale && found == current
         ),
         "ABA conflict must report current revision"
     );
@@ -576,11 +574,10 @@ async fn assert_conflict<S: StateTableStore>(
         .expect_err("batch must fail precondition");
     assert!(matches!(
         err,
-        TableError::Rejected(TableRejection::Conflict {
+        TableError::Rejected(TableRejection::Conflict { first: KeyConflict {
             ref key,
             expected,
-            actual,
-        }) if key == &tkey(failing.0) && expected == failing.1 && actual == expected_actual
+            actual }, .. }) if key == &tkey(failing.0) && expected == failing.1 && actual == expected_actual
     ));
 }
 
@@ -614,7 +611,10 @@ async fn check_conditions_observe_pre_batch_state<S: StateTableStore>(store: &S,
         .expect_err("Present must check pre-batch state, not staged Put");
     assert!(matches!(
         err,
-        TableError::Rejected(TableRejection::Conflict { actual: None, .. })
+        TableError::Rejected(TableRejection::Conflict {
+            first: KeyConflict { actual: None, .. },
+            ..
+        })
     ));
     assert_eq!(
         store
@@ -1521,8 +1521,12 @@ async fn check_concurrent_absent_single_winner<S: StateTableStore + 'static>(sto
                 winner = committed.last_revision;
             }
             Err(TableError::Rejected(TableRejection::Conflict {
-                expected: ExpectedEntry::Absent,
-                actual: Some(found),
+                first:
+                    KeyConflict {
+                        expected: ExpectedEntry::Absent,
+                        actual: Some(found),
+                        ..
+                    },
                 ..
             })) => conflicts.push(found),
             other => panic!("unexpected Absent race outcome: {other:?}"),
@@ -1824,8 +1828,11 @@ async fn run_delete_range_serialization_round<S: StateTableStore + 'static>(
                     outcome,
                     Ok(_)
                         | Err(TableError::Rejected(TableRejection::Conflict {
-                            expected: ExpectedEntry::Present,
-                            actual: None,
+                            first: KeyConflict {
+                                expected: ExpectedEntry::Present,
+                                actual: None,
+                                ..
+                            },
                             ..
                         }))
                 ),
@@ -2141,7 +2148,7 @@ async fn check_duplicate_table_rejections<S, P>(
         .await
         .expect_err("duplicate table in tables");
     assert!(
-        matches!(dup, AtomicCheckpointError::DuplicateTable { ref table } if table == ids.table_a)
+        matches!(dup, AtomicCheckpointError::Tables(TableBatchesError::DuplicateTable { ref table }) if table == ids.table_a)
     );
 
     let dup_clear = store
@@ -2160,7 +2167,7 @@ async fn check_duplicate_table_rejections<S, P>(
         .await
         .expect_err("duplicate table in tables_to_clear");
     assert!(
-        matches!(dup_clear, AtomicCheckpointError::DuplicateTable { ref table } if table == ids.table_a)
+        matches!(dup_clear, AtomicCheckpointError::Tables(TableBatchesError::DuplicateTable { ref table }) if table == ids.table_a)
     );
 }
 
@@ -2205,10 +2212,10 @@ async fn check_table_conflict_and_size_rollback<S, P>(
         .expect_err("table_b conflict must abort checkpoint and table_a");
     assert!(matches!(
         err_conflict,
-        AtomicCheckpointError::TableRejected {
+        AtomicCheckpointError::Tables(TableBatchesError::TableRejected {
             ref table,
             rejection: TableRejection::Conflict { .. },
-        } if table == ids.table_b
+        }) if table == ids.table_b
     ));
 
     let oversized = put_batch(&[0x01], Bytes::from(vec![0x11; MAX_TABLE_SCAN_BYTES]), None);
@@ -2238,10 +2245,10 @@ async fn check_table_conflict_and_size_rollback<S, P>(
         .expect_err("oversized entry must abort checkpoint and table_a");
     assert!(matches!(
         err_large,
-        AtomicCheckpointError::TableRejected {
+        AtomicCheckpointError::Tables(TableBatchesError::TableRejected {
             ref table,
             rejection: TableRejection::EntryTooLarge { .. },
-        } if table == ids.table_b
+        }) if table == ids.table_b
     ));
 }
 
@@ -2283,10 +2290,10 @@ async fn check_table_invalid_id_rollback<S, P>(
         .expect_err("invalid table id must abort checkpoint and table_a");
     assert!(matches!(
         err_id,
-        AtomicCheckpointError::TableRejected {
+        AtomicCheckpointError::Tables(TableBatchesError::TableRejected {
             rejection: TableRejection::InvalidTableId(TableIdError::Empty),
             ..
-        }
+        })
     ));
 
     let err_clear_id = store
@@ -2306,10 +2313,10 @@ async fn check_table_invalid_id_rollback<S, P>(
         .expect_err("invalid table id in tables_to_clear must reject");
     assert!(matches!(
         err_clear_id,
-        AtomicCheckpointError::TableRejected {
+        AtomicCheckpointError::Tables(TableBatchesError::TableRejected {
             rejection: TableRejection::InvalidTableId(TableIdError::Empty),
             ..
-        }
+        })
     ));
 
     assert_eq!(
@@ -2537,14 +2544,13 @@ async fn assert_post_clear_conflict_rolls_back_clear<S, P>(
         .expect_err("Present precondition on a cleared table must conflict with actual: None");
     assert!(matches!(
         err_cleared_present,
-        AtomicCheckpointError::TableRejected {
+        AtomicCheckpointError::Tables(TableBatchesError::TableRejected {
             ref table,
-            rejection: TableRejection::Conflict {
+            rejection: TableRejection::Conflict { first: KeyConflict {
                 expected: ExpectedEntry::Present,
                 actual: None,
-                ..
-            },
-        } if table == table_a
+                .. }, .. },
+        }) if table == table_a
     ));
 
     assert_pre_rebuild_state_intact(store, ckpt, cleared, (ckpt_r1, r_old_row), p2).await;

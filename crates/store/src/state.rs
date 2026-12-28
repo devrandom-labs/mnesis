@@ -1,5 +1,6 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::error::Error;
 use core::future::Future;
 use core::num::{NonZeroU32, NonZeroU64};
 
@@ -7,6 +8,7 @@ use mnesis::{Id, Version};
 
 use crate::checkpoint::{CheckpointError, CheckpointHydrated, CheckpointStore, CheckpointWrite};
 use crate::codec::{Decode, Encode, OwningCodec};
+use crate::error::{ErrorProvenance, StoreError};
 use crate::store::Store;
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -81,7 +83,7 @@ impl<S, P> Hydrated<S, P> {
 /// Generic over the position type `P`; aggregate snapshots use `Version`.
 pub trait SnapshotStore<S, P>: Send + Sync {
     /// Adapter-specific error type.
-    type Error: core::error::Error + Send + Sync + 'static;
+    type Error: StoreError;
 
     /// Load the saved state and position from a single consistent snapshot.
     ///
@@ -446,6 +448,9 @@ where
             )
             .await
             .map_err(|error| match error {
+                CheckpointError::NotApplied(source) => {
+                    CheckpointError::NotApplied(CodecSnapshotStoreError::Store(source))
+                }
                 CheckpointError::Store(source) => {
                     CheckpointError::Store(CodecSnapshotStoreError::Store(source))
                 }
@@ -473,4 +478,22 @@ pub enum CodecSnapshotStoreError<S, EncErr, DecErr> {
     /// labels (≤64 bytes via `Id::to_label`) and snapshot bytes ≤ 4 GiB.
     #[error("envelope synthesis error: {0}")]
     EnvelopeSynthesis(#[source] crate::envelope::ForDecodeError),
+}
+
+/// A storage failure keeps the byte store's own provenance. A codec or envelope
+/// failure repeats for the same value, so it is lasting.
+impl<S, EncErr, DecErr> StoreError for CodecSnapshotStoreError<S, EncErr, DecErr>
+where
+    S: StoreError,
+    EncErr: Error + Send + Sync + 'static,
+    DecErr: Error + Send + Sync + 'static,
+{
+    fn provenance(&self) -> ErrorProvenance {
+        match self {
+            Self::Store(source) => source.provenance(),
+            Self::Encode(_) | Self::Decode(_) | Self::EnvelopeSynthesis(_) => {
+                ErrorProvenance::Store
+            }
+        }
+    }
 }

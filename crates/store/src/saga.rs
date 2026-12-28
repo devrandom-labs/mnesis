@@ -446,16 +446,16 @@ where
 #[cfg(test)]
 mod error_tests {
     use super::SagaError;
-    use crate::error::StoreError;
+    use crate::error::RepositoryError;
     use mnesis::{ErrorId, Version};
 
     type TestStoreError =
-        StoreError<std::io::Error, std::convert::Infallible, std::convert::Infallible>;
+        RepositoryError<std::io::Error, std::convert::Infallible, std::convert::Infallible>;
     type TestSagaError = SagaError<&'static str, TestStoreError>;
 
     #[test]
     fn conflict_store_error_is_conflict() {
-        let e: TestSagaError = SagaError::Store(StoreError::Conflict {
+        let e: TestSagaError = SagaError::Store(RepositoryError::Conflict {
             stream_id: ErrorId::from_display(&"s"),
             expected: Some(Version::INITIAL),
             actual: None,

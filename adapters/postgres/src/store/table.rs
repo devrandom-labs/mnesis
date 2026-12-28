@@ -7,16 +7,18 @@
 //! Rows name their table by its number in `mnesis.keys`. A number is assigned by
 //! the table's first put, so a table without one is empty.
 
-use std::collections::{BTreeSet, HashMap};
-use std::num::NonZeroU64;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Bound;
 
 use bytes::Bytes;
 use mnesis::{ErrorId, Id};
+use mnesis_store::StreamKey;
 use mnesis_store::table::{
-    CommittedBatch, ExpectedEntry, ExpiredCursor, ExpiredPage, ExpiryTick, KeyCondition,
-    MAX_TABLE_SCAN_BYTES, ScanLimit, StateTableStore, TableBatch, TableEntry, TableError, TableKey,
-    TableMutation, TablePage, TableRange, TableRejection, validate_table_id,
+    CommittedBatch, EntryHead, ExpiredCursor, ExpiredPage, ExpiryTick, KeyCondition,
+    MAX_TABLE_SCAN_BYTES, ScanLimit, ScopedTableBatch, StateTableStore, TableBatch,
+    TableBatchesError, TableEntry, TableError, TableKey, TableMutation, TablePage, TableRange,
+    TableRejection, check_all, validate_table_id,
 };
 use sqlx::error::DatabaseError;
 use sqlx::{PgConnection, Postgres, QueryBuilder, Transaction};
@@ -28,9 +30,12 @@ use super::{PostgresError, PostgresStore, corrupt, corrupt_value, create_key, re
 #[cfg(feature = "projection")]
 mod projection;
 
-/// Batches touching more keys lock their whole table instead, so one batch
-/// cannot exhaust the server's shared lock table.
-const MAX_PER_KEY_ADVISORY_LOCKS: usize = 64;
+/// The most distinct keys a batch can name and still lock them one by one.
+///
+/// A batch whose conditions and mutations name more, or that contains a range
+/// delete, takes a whole-table advisory lock. One batch therefore cannot exhaust
+/// the server's shared lock table.
+pub const WHOLE_TABLE_LOCK_ABOVE_KEYS: usize = 64;
 
 /// `nextval` reached the end of a sequence that does not cycle.
 const SEQUENCE_LIMIT_EXCEEDED: &str = "2200H";
@@ -47,9 +52,21 @@ enum BatchError {
 impl From<BatchError> for TableError<PostgresError> {
     fn from(error: BatchError) -> Self {
         match error {
-            BatchError::Store(source) => Self::Store(source),
+            BatchError::Store(source) => Self::from_store(source),
             BatchError::Rejected(rejection) => Self::Rejected(rejection),
         }
+    }
+}
+
+type BatchesError = TableBatchesError<PostgresError>;
+
+fn table_error(table: &StreamKey, error: BatchError) -> BatchesError {
+    match error {
+        BatchError::Store(source) => TableBatchesError::from_store(source),
+        BatchError::Rejected(rejection) => TableBatchesError::TableRejected {
+            table: table.clone(),
+            rejection,
+        },
     }
 }
 
@@ -73,6 +90,14 @@ impl<'a> Target<'a> {
             .ok()
             .and_then(NonZeroU64::new)
             .ok_or_else(|| corrupt(self.label, "state table revision <= 0"))
+    }
+
+    /// The server renders expiry as text because it exceeds a signed integer.
+    fn expiry(self, stored: Option<&str>) -> Result<Option<ExpiryTick>, PostgresError> {
+        stored
+            .map(|raw| raw.parse().map(ExpiryTick::from_raw))
+            .transpose()
+            .map_err(|source| corrupt_value(self.label, &source))
     }
 }
 
@@ -104,16 +129,11 @@ impl EntryRow {
                 limit,
             });
         }
-        let expires_at = self
-            .expires_at
-            .map(|raw| raw.parse::<u64>().map(ExpiryTick::from_raw))
-            .transpose()
-            .map_err(|source| corrupt_value(table.label, &source))?;
         Ok(TableEntry {
             key: TableKey::try_from(self.entry_key)
                 .map_err(|source| corrupt_value(table.label, &source))?,
             revision: table.revision(self.revision)?,
-            expires_at,
+            expires_at: table.expiry(self.expires_at.as_deref())?,
             value: self
                 .value
                 .map(Bytes::from)
@@ -225,7 +245,7 @@ fn point_keys(batch: &TableBatch) -> Option<BTreeSet<&TableKey>> {
             TableMutation::DeleteRange { .. } => return None,
         }
     }
-    (keys.len() <= MAX_PER_KEY_ADVISORY_LOCKS).then_some(keys)
+    (keys.len() <= WHOLE_TABLE_LOCK_ABOVE_KEYS).then_some(keys)
 }
 
 impl<'a> Locks<'a> {
@@ -282,35 +302,16 @@ impl<'a> Locks<'a> {
 // Batch application; callers hold the batch's locks.
 // ---------------------------------------------------------------------------
 
-fn check_condition(
-    condition: &KeyCondition,
-    actual: Option<NonZeroU64>,
-) -> Result<(), TableRejection> {
-    let holds = match condition.expected {
-        ExpectedEntry::Absent => actual.is_none(),
-        ExpectedEntry::Revision(revision) => actual == Some(revision),
-        ExpectedEntry::Present => actual.is_some(),
-    };
-    if holds {
-        return Ok(());
-    }
-    Err(TableRejection::Conflict {
-        key: condition.key.clone(),
-        expected: condition.expected,
-        actual,
-    })
-}
-
-/// Current revisions of the rows that `conditions` name.
-async fn revisions(
+/// Current state of the rows that `conditions` name.
+async fn heads(
     conn: &mut PgConnection,
     table: Target<'_>,
     number: i64,
     conditions: &[KeyCondition],
-) -> Result<HashMap<Vec<u8>, NonZeroU64>, PostgresError> {
+) -> Result<HashMap<Vec<u8>, EntryHead>, PostgresError> {
     let keys: Vec<&[u8]> = conditions.iter().map(|c| c.key.as_bytes()).collect();
-    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT entry_key, revision FROM mnesis.state_entries \
+    let rows: Vec<(Vec<u8>, i64, Option<String>)> = sqlx::query_as(
+        "SELECT entry_key, revision, expires_at::pg_catalog.text FROM mnesis.state_entries \
          WHERE table_id OPERATOR(pg_catalog.=) $1 AND entry_key OPERATOR(pg_catalog.=) ANY ($2)",
     )
     .bind(number)
@@ -319,7 +320,13 @@ async fn revisions(
     .await
     .map_err(PostgresError::Sqlx)?;
     rows.into_iter()
-        .map(|(key, stored)| Ok((key, table.revision(stored)?)))
+        .map(|(key, revision, expires_at)| {
+            let head = EntryHead {
+                revision: table.revision(revision)?,
+                expires_at: table.expiry(expires_at.as_deref())?,
+            };
+            Ok((key, head))
+        })
         .collect()
 }
 
@@ -330,15 +337,10 @@ async fn check_conditions(
     conditions: &[KeyCondition],
 ) -> Result<(), BatchError> {
     let current = match found {
-        Some(number) if !conditions.is_empty() => {
-            revisions(conn, table, number, conditions).await?
-        }
+        Some(number) if !conditions.is_empty() => heads(conn, table, number, conditions).await?,
         _ => HashMap::new(),
     };
-    conditions.iter().try_for_each(|condition| {
-        check_condition(condition, current.get(condition.key.as_bytes()).copied())
-    })?;
-    Ok(())
+    check_all(conditions, |key| Ok(current.get(key.as_bytes()).copied()))
 }
 
 async fn put(
@@ -420,6 +422,13 @@ fn has_put(batch: &TableBatch) -> bool {
         .any(|mutation| matches!(mutation, TableMutation::Put { .. }))
 }
 
+/// The result for a table that was never written and gets no put: there is
+/// nothing to delete.
+const UNCHANGED: CommittedBatch = CommittedBatch {
+    deleted_entries: 0,
+    last_revision: None,
+};
+
 /// Run the mutations in order, once every precondition holds. After an error the
 /// caller must drop the transaction, which undoes the steps already taken.
 async fn mutate(
@@ -454,6 +463,108 @@ async fn mutate(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Several tables in one transaction
+// ---------------------------------------------------------------------------
+
+/// Validate every table id in order, rejecting repeats.
+fn distinct<'a>(
+    tables: impl Iterator<Item = &'a StreamKey>,
+) -> Result<Vec<Target<'a>>, BatchesError> {
+    let mut seen = HashSet::new();
+    tables
+        .map(|table| {
+            let target =
+                Target::new(table).map_err(|rejection| table_error(table, rejection.into()))?;
+            if !seen.insert(target.id) {
+                return Err(TableBatchesError::DuplicateTable {
+                    table: table.clone(),
+                });
+            }
+            Ok(target)
+        })
+        .collect()
+}
+
+/// A cleared table is locked whole, which already covers any batch on it.
+fn locks<'a>(
+    cleared: &[Target<'a>],
+    targets: &[Target<'a>],
+    tables: &[ScopedTableBatch<'a>],
+) -> Locks<'a> {
+    let mut locks = Locks::default();
+    let whole: HashSet<&[u8]> = cleared.iter().map(|target| target.id).collect();
+    for target in cleared {
+        locks.whole_table(*target);
+    }
+    for (target, scoped) in targets.iter().zip(tables) {
+        if !whole.contains(target.id) {
+            locks.batch(*target, scoped.batch);
+        }
+    }
+    locks
+}
+
+/// Keys of the names a transaction writes, and those that have none yet.
+#[derive(Default)]
+struct Numbers<'a> {
+    known: BTreeMap<&'a [u8], i64>,
+    missing: BTreeSet<&'a [u8]>,
+}
+
+impl<'a> Numbers<'a> {
+    /// Check every batch's conditions before any of them mutates.
+    async fn resolve(
+        conn: &mut PgConnection,
+        targets: &[Target<'a>],
+        tables: &[ScopedTableBatch<'a>],
+    ) -> Result<Self, BatchesError> {
+        let mut numbers = Self::default();
+        for (target, scoped) in targets.iter().zip(tables) {
+            let found = read_key(conn, target.id)
+                .await
+                .map_err(TableBatchesError::from_store)?;
+            check_conditions(conn, *target, found, scoped.batch.conditions())
+                .await
+                .map_err(|error| table_error(scoped.table, error))?;
+            if let Some(number) = found {
+                numbers.known.insert(target.id, number);
+            } else if has_put(scoped.batch) {
+                numbers.missing.insert(target.id);
+            }
+        }
+        Ok(numbers)
+    }
+
+    /// Creating a key waits for any transaction creating the same one. Byte
+    /// order across all names keeps those waits free of cycles.
+    async fn create_missing(&mut self, conn: &mut PgConnection) -> Result<(), PostgresError> {
+        for name in std::mem::take(&mut self.missing) {
+            self.known.insert(name, create_key(conn, name).await?);
+        }
+        Ok(())
+    }
+
+    async fn mutate(
+        &self,
+        conn: &mut PgConnection,
+        targets: &[Target<'a>],
+        tables: &[ScopedTableBatch<'a>],
+    ) -> Result<Vec<CommittedBatch>, BatchesError> {
+        let mut committed = Vec::with_capacity(tables.len());
+        for (target, scoped) in targets.iter().zip(tables) {
+            let result = match self.known.get(target.id) {
+                Some(number) => mutate(conn, *target, *number, scoped.batch)
+                    .await
+                    .map_err(|error| table_error(scoped.table, error))?,
+                None => UNCHANGED,
+            };
+            committed.push(result);
+        }
+        Ok(committed)
+    }
+}
+
 impl PostgresStore {
     fn check_entry_sizes(&self, batch: &TableBatch) -> Result<(), BatchError> {
         let limit = usize::try_from(self.inner.limits.bytes.get()).map_err(|source| {
@@ -476,6 +587,19 @@ impl PostgresStore {
             }
         }
         Ok(())
+    }
+
+    /// Check everything about scoped batches that needs no database.
+    fn check_batches<'a>(
+        &self,
+        tables: &[ScopedTableBatch<'a>],
+    ) -> Result<Vec<Target<'a>>, BatchesError> {
+        let targets = distinct(tables.iter().map(|scoped| scoped.table))?;
+        for scoped in tables {
+            self.check_entry_sizes(scoped.batch)
+                .map_err(|error| table_error(scoped.table, error))?;
+        }
+        Ok(targets)
     }
 
     /// Begin a table write. The locks come first: a statement before them could
@@ -543,10 +667,10 @@ impl StateTableStore for PostgresStore {
         .bind(limit)
         .fetch_optional(self.pool())
         .await
-        .map_err(|source| TableError::Store(PostgresError::Sqlx(source)))?;
+        .map_err(|source| TableError::from_store(PostgresError::Sqlx(source)))?;
         row.map(|found| found.decode(target, limit))
             .transpose()
-            .map_err(TableError::Store)
+            .map_err(TableError::from_store)
     }
 
     async fn scan_entries(
@@ -561,7 +685,7 @@ impl StateTableStore for PostgresStore {
         let (entries, more) = self
             .fetch_page(target, query, "entry_key", limit)
             .await
-            .map_err(TableError::Store)?;
+            .map_err(TableError::from_store)?;
         let next_after = entries
             .last()
             .filter(|_| more)
@@ -602,7 +726,7 @@ impl StateTableStore for PostgresStore {
         let (entries, more) = self
             .fetch_page(target, query, "expires_at, entry_key", limit)
             .await
-            .map_err(TableError::Store)?;
+            .map_err(TableError::from_store)?;
         let next_after = entries.last().filter(|_| more).and_then(|entry| {
             entry.expires_at.map(|expires_at| ExpiredCursor {
                 expires_at,
@@ -628,27 +752,62 @@ impl StateTableStore for PostgresStore {
         self.check_entry_sizes(batch)?;
         let mut locks = Locks::default();
         locks.batch(target, batch);
-        let mut tx = self.begin_locked(locks).await.map_err(TableError::Store)?;
+        let mut tx = self
+            .begin_locked(locks)
+            .await
+            .map_err(TableError::from_store)?;
         let found = read_key(&mut tx, target.id)
             .await
-            .map_err(TableError::Store)?;
+            .map_err(TableError::from_store)?;
         check_conditions(&mut tx, target, found, batch.conditions()).await?;
         let assigned = match found {
             None if has_put(batch) => Some(
                 create_key(&mut tx, target.id)
                     .await
-                    .map_err(TableError::Store)?,
+                    .map_err(TableError::from_store)?,
             ),
             known => known,
         };
         let committed = match assigned {
             Some(number) => mutate(&mut tx, target, number, batch).await?,
-            None => CommittedBatch {
-                deleted_entries: 0,
-                last_revision: None,
-            },
+            None => UNCHANGED,
         };
-        durability::commit(tx).await.map_err(TableError::Store)?;
+        durability::commit(tx)
+            .await
+            .map_err(TableError::from_store)?;
         Ok(committed)
+    }
+
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(name = "mnesis.postgres.table_batches", level = "debug", skip_all)
+    )]
+    async fn commit_table_batches(
+        &self,
+        tables: &[ScopedTableBatch<'_>],
+    ) -> Result<Vec<CommittedBatch>, BatchesError> {
+        if tables.is_empty() {
+            return Ok(Vec::new());
+        }
+        let targets = self.check_batches(tables)?;
+        let mut tx = self
+            .begin_locked(locks(&[], &targets, tables))
+            .await
+            .map_err(TableBatchesError::from_store)?;
+        let mut numbers = Numbers::resolve(&mut tx, &targets, tables).await?;
+        numbers
+            .create_missing(&mut tx)
+            .await
+            .map_err(TableBatchesError::from_store)?;
+        let committed = numbers.mutate(&mut tx, &targets, tables).await?;
+        durability::commit(tx)
+            .await
+            .map_err(TableBatchesError::from_store)?;
+        Ok(committed)
+    }
+
+    /// [`WHOLE_TABLE_LOCK_ABOVE_KEYS`].
+    fn point_lock_keys(&self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(WHOLE_TABLE_LOCK_ABOVE_KEYS)
     }
 }

@@ -25,6 +25,7 @@ mod limits;
 mod page;
 mod position;
 mod schema;
+mod session;
 mod store;
 mod wake;
 
@@ -33,4 +34,5 @@ pub use error::PostgresError;
 pub use history::History;
 pub use limits::Limits;
 pub use position::PgAllPos;
-pub use store::PostgresStore;
+pub use session::{PostgresSessionLimits, PostgresSessionLimitsError};
+pub use store::{PostgresStore, WHOLE_TABLE_LOCK_ABOVE_KEYS};

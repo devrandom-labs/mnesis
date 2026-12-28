@@ -1,6 +1,5 @@
 //! A projection checkpoint and its tables, committed in one transaction.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU64;
 
 use mnesis::Id;
@@ -13,47 +12,22 @@ use mnesis_store::table::{
 use crate::{PgAllPos, PostgresError, PostgresStore, durability};
 
 use super::super::checkpoint::{Claim, WriteError};
-use super::super::{create_key, read_key};
-use super::{BatchError, Locks, Target, check_conditions, delete_range, has_put, mutate};
+use super::super::read_key;
+use super::{BatchesError, Numbers, delete_range, distinct, locks};
 
 type AtomicError = AtomicCheckpointError<PostgresError>;
+
+fn atomic(source: PostgresError) -> AtomicError {
+    BatchesError::from_store(source).into()
+}
 
 impl From<WriteError> for AtomicError {
     fn from(error: WriteError) -> Self {
         match error {
-            WriteError::Store(source) => Self::Store(source),
+            WriteError::Store(source) => atomic(source),
             WriteError::Rejected(rejection) => Self::CheckpointRejected(rejection),
         }
     }
-}
-
-fn table_error(table: &StreamKey, error: BatchError) -> AtomicError {
-    match error {
-        BatchError::Store(source) => AtomicCheckpointError::Store(source),
-        BatchError::Rejected(rejection) => AtomicCheckpointError::TableRejected {
-            table: table.clone(),
-            rejection,
-        },
-    }
-}
-
-/// Validate every table id in order, rejecting repeats.
-fn distinct<'a>(
-    tables: impl Iterator<Item = &'a StreamKey>,
-) -> Result<Vec<Target<'a>>, AtomicError> {
-    let mut seen = HashSet::new();
-    tables
-        .map(|table| {
-            let target =
-                Target::new(table).map_err(|rejection| table_error(table, rejection.into()))?;
-            if !seen.insert(target.id) {
-                return Err(AtomicCheckpointError::DuplicateTable {
-                    table: table.clone(),
-                });
-            }
-            Ok(target)
-        })
-        .collect()
 }
 
 impl AtomicProjectionStore<PgAllPos> for PostgresStore {
@@ -69,91 +43,36 @@ impl AtomicProjectionStore<PgAllPos> for PostgresStore {
         tables: &[ScopedTableBatch<'_>],
     ) -> Result<NonZeroU64, AtomicError> {
         self.check_checkpoint(checkpoint_id, &checkpoint)
-            .map_err(AtomicCheckpointError::Store)?;
+            .map_err(atomic)?;
         if checkpoint.mode == CheckpointMode::Advance && !tables_to_clear.is_empty() {
             return Err(CheckpointRejection::InvalidRebuild.into());
         }
         let cleared = distinct(tables_to_clear.iter().copied())?;
-        let targets = distinct(tables.iter().map(|scoped| scoped.table))?;
-        for scoped in tables {
-            self.check_entry_sizes(scoped.batch)
-                .map_err(|error| table_error(scoped.table, error))?;
-        }
+        let targets = self.check_batches(tables)?;
 
         let mut tx = self
             .begin_locked(locks(&cleared, &targets, tables))
             .await
-            .map_err(AtomicCheckpointError::Store)?;
+            .map_err(atomic)?;
         let mut claim = Claim::acquire(&mut tx, checkpoint_id, checkpoint, self.history()).await?;
         for target in cleared {
-            let found = read_key(&mut tx, target.id)
-                .await
-                .map_err(AtomicCheckpointError::Store)?;
+            let found = read_key(&mut tx, target.id).await.map_err(atomic)?;
             if let Some(number) = found {
                 delete_range(&mut tx, number, &TableRange::all())
                     .await
-                    .map_err(AtomicCheckpointError::Store)?;
+                    .map_err(atomic)?;
             }
         }
-        let mut numbers = BTreeMap::new();
+        let mut numbers = Numbers::resolve(&mut tx, &targets, tables).await?;
         let unkeyed = claim.missing_key();
-        let mut missing: BTreeSet<_> = unkeyed.into_iter().collect();
-        for (target, scoped) in targets.iter().zip(tables) {
-            let found = read_key(&mut tx, target.id)
-                .await
-                .map_err(AtomicCheckpointError::Store)?;
-            check_conditions(&mut tx, *target, found, scoped.batch.conditions())
-                .await
-                .map_err(|error| table_error(scoped.table, error))?;
-            if let Some(number) = found {
-                numbers.insert(target.id, number);
-            } else if has_put(scoped.batch) {
-                missing.insert(target.id);
-            }
+        numbers.missing.extend(unkeyed);
+        numbers.create_missing(&mut tx).await.map_err(atomic)?;
+        if let Some(number) = unkeyed.and_then(|name| numbers.known.get(name)) {
+            claim.assign_key(*number);
         }
-        // Creating a key waits for any transaction creating the same one. Byte
-        // order across tables and checkpoint keeps those waits free of cycles.
-        for name in missing {
-            let number = create_key(&mut tx, name)
-                .await
-                .map_err(AtomicCheckpointError::Store)?;
-            if unkeyed == Some(name) {
-                claim.assign_key(number);
-            }
-            numbers.insert(name, number);
-        }
-        for (target, scoped) in targets.into_iter().zip(tables) {
-            let Some(number) = numbers.get(target.id).copied() else {
-                // Never written and nothing to put, so there is nothing to delete.
-                continue;
-            };
-            mutate(&mut tx, target, number, scoped.batch)
-                .await
-                .map_err(|error| table_error(scoped.table, error))?;
-        }
+        numbers.mutate(&mut tx, &targets, tables).await?;
         let revision = claim.save(&mut tx).await?;
-        durability::commit(tx)
-            .await
-            .map_err(AtomicCheckpointError::Store)?;
+        durability::commit(tx).await.map_err(atomic)?;
         Ok(revision)
     }
-}
-
-/// A cleared table is locked whole, which already covers any batch on it.
-fn locks<'a>(
-    cleared: &[Target<'a>],
-    targets: &[Target<'a>],
-    tables: &[ScopedTableBatch<'a>],
-) -> Locks<'a> {
-    let mut locks = Locks::default();
-    let whole: HashSet<&[u8]> = cleared.iter().map(|target| target.id).collect();
-    for target in cleared {
-        locks.whole_table(*target);
-    }
-    for (target, scoped) in targets.iter().zip(tables) {
-        if !whole.contains(target.id) {
-            locks.batch(*target, scoped.batch);
-        }
-    }
-    locks
 }

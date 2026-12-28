@@ -2,18 +2,21 @@ use crate::blocking::{BlockingConfig, BlockingStream, Executor};
 use crate::partition::TableScope;
 use crate::scan::{GlobalScan, ScanCursor, StreamScan};
 use crate::store::Storage;
+use crate::table::validate_distinct;
 use crate::{Durability, FjallError, FjallStoreBuilder, GlobalSeq};
 use futures::executor::block_on;
 use mnesis::{Id, Version};
 use mnesis_store::error::AppendError;
 use mnesis_store::store::AllWatermarkStore;
 use mnesis_store::table::{
-    CommittedBatch, ExpiredCursor, ExpiredPage, ExpiryTick, ScanLimit, StateTableStore, TableBatch,
-    TableEntry, TableError, TableKey, TablePage, TableRange,
+    CommittedBatch, ExpiredCursor, ExpiredPage, ExpiryTick, ScanLimit, ScopedTableBatch,
+    StateTableStore, TableBatch, TableBatchesError, TableEntry, TableError, TableKey, TablePage,
+    TableRange,
 };
 use mnesis_store::wake::WakeSource;
 use mnesis_store::{PendingBatch, RawEventStore, StreamKey};
 use mnesis_wake::{NotifyError, WakeReg};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -99,8 +102,12 @@ impl RawEventStore for FjallStore {
         envelopes: PendingBatch<'_>,
     ) -> Result<GlobalSeq, AppendError<FjallError>> {
         crate::limits::validate_key(id.as_ref(), crate::MAX_STREAM_ID_LEN)
-            .map_err(AppendError::Store)?;
-        let slot = self.executor.reserve().await.map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
+        let slot = self
+            .executor
+            .reserve()
+            .await
+            .map_err(AppendError::from_store)?;
         let storage = Arc::clone(&self.storage);
         let owned_id = id.clone();
         // Cross-thread work must own inputs; admission bounds these copies.
@@ -114,7 +121,7 @@ impl RawEventStore for FjallStore {
             ))
         })
         .await
-        .map_err(AppendError::Store)?
+        .map_err(AppendError::from_store)?
     }
 
     async fn read_stream(&self, id: &StreamKey, from: Version) -> Result<Self::Stream, FjallError> {
@@ -179,13 +186,17 @@ impl StateTableStore for FjallStore {
         key: &TableKey,
     ) -> Result<Option<TableEntry>, TableError<FjallError>> {
         let scope = TableScope::new(table)?;
-        let slot = self.executor.reserve().await.map_err(TableError::Store)?;
+        let slot = self
+            .executor
+            .reserve()
+            .await
+            .map_err(TableError::from_store)?;
         let storage = Arc::clone(&self.storage);
         let owned_key = key.clone();
         slot.submit(move || storage.get_entry(&scope, &owned_key))
             .await
             .flatten()
-            .map_err(TableError::Store)
+            .map_err(TableError::from_store)
     }
 
     async fn scan_entries(
@@ -195,13 +206,17 @@ impl StateTableStore for FjallStore {
         limit: ScanLimit,
     ) -> Result<TablePage, TableError<FjallError>> {
         let scope = TableScope::new(table)?;
-        let slot = self.executor.reserve().await.map_err(TableError::Store)?;
+        let slot = self
+            .executor
+            .reserve()
+            .await
+            .map_err(TableError::from_store)?;
         let storage = Arc::clone(&self.storage);
         let owned_range = range.clone();
         slot.submit(move || storage.scan_entries(&scope, &owned_range, limit))
             .await
             .flatten()
-            .map_err(TableError::Store)
+            .map_err(TableError::from_store)
     }
 
     async fn scan_expired_entries(
@@ -212,13 +227,17 @@ impl StateTableStore for FjallStore {
         limit: ScanLimit,
     ) -> Result<ExpiredPage, TableError<FjallError>> {
         let scope = TableScope::new(table)?;
-        let slot = self.executor.reserve().await.map_err(TableError::Store)?;
+        let slot = self
+            .executor
+            .reserve()
+            .await
+            .map_err(TableError::from_store)?;
         let storage = Arc::clone(&self.storage);
         let cursor = after.cloned();
         slot.submit(move || storage.scan_expired_entries(&scope, as_of, cursor.as_ref(), limit))
             .await
             .flatten()
-            .map_err(TableError::Store)
+            .map_err(TableError::from_store)
     }
 
     async fn commit_table_batch(
@@ -227,15 +246,54 @@ impl StateTableStore for FjallStore {
         batch: &TableBatch,
     ) -> Result<CommittedBatch, TableError<FjallError>> {
         let scope = TableScope::new(table)?;
-        let slot = self.executor.reserve().await.map_err(TableError::Store)?;
+        let slot = self
+            .executor
+            .reserve()
+            .await
+            .map_err(TableError::from_store)?;
         let storage = Arc::clone(&self.storage);
         let owned_batch = batch.clone();
         let committed = slot
             .submit(move || storage.commit_table_batch(&scope, &owned_batch))
             .await
-            .map_err(TableError::Store)??;
+            .map_err(TableError::from_store)??;
         Ok(committed)
     }
+
+    async fn commit_table_batches(
+        &self,
+        tables: &[ScopedTableBatch<'_>],
+    ) -> Result<Vec<CommittedBatch>, TableBatchesError<FjallError>> {
+        validate_distinct(tables.iter().map(|scoped| scoped.table))?;
+        if tables.is_empty() {
+            return Ok(Vec::new());
+        }
+        let slot = self
+            .executor
+            .reserve()
+            .await
+            .map_err(TableBatchesError::from_store)?;
+        let storage = Arc::clone(&self.storage);
+        let batches = owned_batches(tables);
+        slot.submit(move || storage.commit_table_batches(&batches))
+            .await
+            .map_err(TableBatchesError::from_store)?
+    }
+
+    /// One writer transaction covers every keyspace, so no batch is ever large
+    /// enough to coarsen its lock.
+    fn point_lock_keys(&self) -> Option<NonZeroUsize> {
+        Some(NonZeroUsize::MAX)
+    }
+}
+
+/// Cross-thread work must own its inputs. Values are shared `Bytes`, so this
+/// copies the lists, not the row payloads.
+fn owned_batches(tables: &[ScopedTableBatch<'_>]) -> Vec<(StreamKey, TableBatch)> {
+    tables
+        .iter()
+        .map(|scoped| (scoped.table.clone(), scoped.batch.clone()))
+        .collect()
 }
 
 #[cfg(feature = "import")]
@@ -365,14 +423,14 @@ mod checkpoints {
                     write: CheckpointWrite<'_, Vec<u8>, $position>,
                 ) -> Result<NonZeroU64, CheckpointError<FjallError>> {
                     crate::limits::validate_key(id.as_ref(), crate::MAX_KEY_LEN)
-                        .map_err(CheckpointError::Store)?;
+                        .map_err(CheckpointError::from_store)?;
                     crate::limits::checkpoint_value_len(write.state.len())
-                        .map_err(CheckpointError::Store)?;
+                        .map_err(CheckpointError::from_store)?;
                     let slot = self
                         .executor
                         .reserve()
                         .await
-                        .map_err(CheckpointError::Store)?;
+                        .map_err(CheckpointError::from_store)?;
                     let storage = Arc::clone(&self.storage);
                     let owned_id = id.clone();
                     let state = write.state.clone();
@@ -396,7 +454,7 @@ mod checkpoints {
                         )
                     })
                     .await
-                    .map_err(CheckpointError::Store)?
+                    .map_err(CheckpointError::from_store)?
                 }
             }
         };
@@ -407,16 +465,23 @@ mod checkpoints {
 
 #[cfg(feature = "projection")]
 mod projections {
+    use super::owned_batches;
     use super::{Arc, FjallError, FjallStore, GlobalSeq, Version};
     use crate::checkpoint::Position;
     use crate::table::validate_tables;
     use mnesis::Id;
     use mnesis_store::StreamKey;
     use mnesis_store::checkpoint::CheckpointWrite;
-    use mnesis_store::table::{AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch};
+    use mnesis_store::table::{
+        AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch, TableBatchesError,
+    };
     use std::num::NonZeroU64;
 
     type AtomicError = AtomicCheckpointError<FjallError>;
+
+    fn storage_error(error: FjallError) -> AtomicError {
+        TableBatchesError::from_store(error).into()
+    }
 
     impl FjallStore {
         async fn commit_projection<P: Position>(
@@ -426,16 +491,10 @@ mod projections {
             tables_to_clear: &[&StreamKey],
             tables: &[ScopedTableBatch<'_>],
         ) -> Result<NonZeroU64, AtomicError> {
-            crate::limits::validate_key(id.as_ref(), crate::MAX_KEY_LEN)
-                .map_err(AtomicCheckpointError::Store)?;
-            crate::limits::checkpoint_value_len(write.state.len())
-                .map_err(AtomicCheckpointError::Store)?;
+            crate::limits::validate_key(id.as_ref(), crate::MAX_KEY_LEN).map_err(storage_error)?;
+            crate::limits::checkpoint_value_len(write.state.len()).map_err(storage_error)?;
             validate_tables(write.mode, tables_to_clear, tables)?;
-            let slot = self
-                .executor
-                .reserve()
-                .await
-                .map_err(AtomicCheckpointError::Store)?;
+            let slot = self.executor.reserve().await.map_err(storage_error)?;
             let storage = Arc::clone(&self.storage);
             let owned_id = id.clone();
             let state = write.state.clone();
@@ -447,10 +506,7 @@ mod projections {
                 ..
             } = write;
             let cleared: Vec<_> = tables_to_clear.iter().copied().cloned().collect();
-            let batches: Vec<_> = tables
-                .iter()
-                .map(|scoped| (scoped.table.clone(), scoped.batch.clone()))
-                .collect();
+            let batches = owned_batches(tables);
             slot.submit(move || {
                 let owned_write = CheckpointWrite {
                     expected,
@@ -462,7 +518,7 @@ mod projections {
                 storage.commit_projection(&owned_id, &owned_write, &cleared, &batches)
             })
             .await
-            .map_err(AtomicCheckpointError::Store)?
+            .map_err(storage_error)?
         }
     }
 
@@ -516,11 +572,72 @@ mod listing {
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
 mod tests {
     use super::{FjallStore, PendingBatch, RawEventStore, StreamKey, Version, block_on};
+    use crate::blocking::Executor;
     use crate::{BlockingConfig, FjallError};
     use futures::{FutureExt, StreamExt};
     use mnesis_store::envelope::pending_envelope;
+    use mnesis_store::error::{AppendError, ErrorProvenance, StoreError};
+    use mnesis_store::table::{StateTableStore, TableBatch, TableError};
     use mnesis_store::wake::{WakeRegistration, WakeSource};
     use std::sync::Arc;
+
+    /// A handle to `store`'s database whose worker accepts no more jobs.
+    fn stopped_handle(store: &FjallStore) -> FjallStore {
+        FjallStore {
+            storage: Arc::clone(&store.storage),
+            executor: Executor::stopped(),
+            config: store.config,
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_closed_is_not_applied() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FjallStore::builder(directory.path()).open().unwrap();
+        let table = StreamKey::from_slice(b"t");
+        let refused = stopped_handle(&store)
+            .commit_table_batch(&table, &TableBatch::default())
+            .await;
+        assert!(matches!(
+            refused,
+            Err(TableError::NotApplied(FjallError::WorkerQueueClosed(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn worker_panic_is_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FjallStore::builder(directory.path()).open().unwrap();
+        let slot = store.executor.reserve().await.unwrap();
+        #[allow(clippy::panic, reason = "the worker panic under test")]
+        let panicked = slot.submit(|| -> () { panic!("injected") }).await;
+        let error = panicked.unwrap_err();
+        assert!(matches!(error, FjallError::WorkerPanicked { .. }));
+        assert_eq!(error.provenance(), ErrorProvenance::Store);
+        assert!(matches!(
+            AppendError::from_store(error),
+            AppendError::Store(FjallError::WorkerPanicked { .. })
+        ));
+    }
+
+    #[cfg(all(feature = "projection", feature = "snapshot"))]
+    mnesis_store_testing::conformance_commit_certainty! {
+        open: || async {
+            let directory = tempfile::tempdir().unwrap();
+            let store = FjallStore::builder(directory.path()).open().unwrap();
+            (store.clone(), (store, directory))
+        },
+        close: |store: FjallStore, guard: (FjallStore, tempfile::TempDir)| async move {
+            (stopped_handle(&store), guard)
+        },
+        reopen: |closed: FjallStore, (store, directory): (FjallStore, tempfile::TempDir)| async move {
+            drop(closed);
+            (store.clone(), (store, directory))
+        },
+        // An opened stream holds its own handle to the store.
+        answers_after_close: &["register", "open_stream"],
+        positions: (Version::new(1).unwrap(), Version::new(3).unwrap()),
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn canceled_append_before_start_leaves_no_event_or_wake() {

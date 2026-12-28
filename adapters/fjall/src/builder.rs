@@ -3,8 +3,8 @@ use crate::error::FjallError;
 #[cfg(feature = "projection")]
 use crate::partition::projection_defaults;
 use crate::partition::{
-    AllIndex, KeyspaceConfig, Partitions, expiry_index_defaults, point_read_defaults,
-    scan_defaults, table_defaults,
+    AllIndex, KeyspaceConfig, Partitions, StateTableMemory, point_read_defaults, scan_defaults,
+    state_entries_options, state_expiry_options,
 };
 use crate::store::Storage;
 use crate::{BlockingConfig, FjallStore};
@@ -33,6 +33,7 @@ pub struct FjallStoreBuilder<S = (), E = ()> {
     upgrade_layout: bool,
     durability: Durability,
     blocking: BlockingConfig,
+    state_tables: StateTableMemory,
 }
 
 impl FjallStoreBuilder {
@@ -46,6 +47,7 @@ impl FjallStoreBuilder {
             upgrade_layout: false,
             durability: Durability::default(),
             blocking: BlockingConfig::default(),
+            state_tables: StateTableMemory::standard(),
         }
     }
 }
@@ -73,6 +75,18 @@ impl<S, E> FjallStoreBuilder<S, E> {
     #[must_use]
     pub const fn durability(mut self, durability: Durability) -> Self {
         self.durability = durability;
+        self
+    }
+
+    /// Set the memory given to the state-table keyspaces. Defaults to
+    /// [`StateTableMemory::standard`].
+    ///
+    /// Applies only to keyspaces this open creates. Fjall keeps the sizes a
+    /// keyspace was created with, so a later open with another preset succeeds
+    /// and leaves them as they are.
+    #[must_use]
+    pub const fn state_table_memory(mut self, memory: StateTableMemory) -> Self {
+        self.state_tables = memory;
         self
     }
 
@@ -107,6 +121,7 @@ impl<S, E> FjallStoreBuilder<S, E> {
             upgrade_layout: self.upgrade_layout,
             durability: self.durability,
             blocking: self.blocking,
+            state_tables: self.state_tables,
         }
     }
 
@@ -133,6 +148,7 @@ impl<S, E> FjallStoreBuilder<S, E> {
             upgrade_layout: self.upgrade_layout,
             durability: self.durability,
             blocking: self.blocking,
+            state_tables: self.state_tables,
         }
     }
 }
@@ -180,8 +196,10 @@ impl<S: KeyspaceConfig, E: KeyspaceConfig> FjallStoreBuilder<S, E> {
         let checkpoint_stream = db.keyspace("checkpoints_stream", projection_defaults)?;
 
         let global = db.keyspace("global", point_read_defaults)?;
-        let state_entries = db.keyspace("state_entries", table_defaults)?;
-        let state_expiry = db.keyspace("state_expiry", expiry_index_defaults)?;
+        let state_entries =
+            db.keyspace("state_entries", || state_entries_options(self.state_tables))?;
+        let state_expiry =
+            db.keyspace("state_expiry", || state_expiry_options(self.state_tables))?;
 
         FjallStore::new(
             Storage {

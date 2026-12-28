@@ -6,6 +6,12 @@
     reason = "native backup assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 #[cfg(feature = "projection")]
 #[path = "support/consumer.rs"]
 mod consumer;
@@ -50,7 +56,6 @@ use mnesis_store::{Repository, Store};
 #[cfg(feature = "projection")]
 use mnesis_test_domains::{Counter as AggregateCounter, CounterEvent, TestId};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
 use tokio::sync::Barrier;
 use tokio::task::yield_now;
 use tokio::time::timeout;
@@ -106,8 +111,8 @@ fn routed(origin: &[u8]) -> StreamKey {
 }
 
 async fn fixture() -> Option<(PostgresStore, PgPool)> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    let pool = PgPoolOptions::new()
+    let url = database::url()?;
+    let pool = limits::pool_options()
         .max_connections(8)
         .connect(&url)
         .await
@@ -601,7 +606,7 @@ async fn logical_restore_rebuilds_a_projection_then_restarts_and_advances_it() {
     let options = target_pool.connect_options().as_ref().clone();
     drop(destination);
     target_pool.close().await;
-    let reopened_pool = PgPoolOptions::new()
+    let reopened_pool = limits::pool_options()
         .max_connections(8)
         .connect_with(options)
         .await

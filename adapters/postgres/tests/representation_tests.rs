@@ -8,6 +8,12 @@
 )]
 #![allow(clippy::missing_panics_doc, reason = "test assertions")]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 use futures::{StreamExt, TryStreamExt};
 use mnesis::Version;
 use mnesis_postgres::{PgAllPos, PostgresStore};
@@ -15,11 +21,10 @@ use mnesis_store::envelope::{PendingBatch, PendingEnvelope, pending_envelope};
 use mnesis_store::inbox::{CommandKey, CommandLookup, PolicyInbox};
 use mnesis_store::{RawEventStore, StreamKey};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
 
 async fn fixture() -> Option<(PostgresStore, PgPool)> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    let pool = PgPoolOptions::new()
+    let url = database::url()?;
+    let pool = limits::pool_options()
         .max_connections(4)
         .connect(&url)
         .await

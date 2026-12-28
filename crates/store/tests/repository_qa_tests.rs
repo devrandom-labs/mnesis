@@ -50,7 +50,7 @@ use mnesis_store::Repository;
 use mnesis_store::Store;
 use mnesis_store::codec::{Decode, Encode};
 use mnesis_store::envelope::PersistedEnvelope;
-use mnesis_store::error::StoreError;
+use mnesis_store::error::RepositoryError;
 use mnesis_store::store::RawEventStore;
 use mnesis_store::upcasting::EventMorsel;
 use mnesis_test_domains::Counter;
@@ -453,8 +453,8 @@ async fn d1_encode_failure_mid_batch_returns_codec_error() {
         .await;
     assert!(result.is_err());
     assert!(
-        matches!(result.unwrap_err(), StoreError::Encode(_)),
-        "mid-batch encode failure must surface as StoreError::Encode"
+        matches!(result.unwrap_err(), RepositoryError::Encode(_)),
+        "mid-batch encode failure must surface as RepositoryError::Encode"
     );
 }
 
@@ -471,7 +471,7 @@ async fn d1_encode_failure_first_event_returns_codec_error() {
     let result = es
         .save(&mut agg, &save_events(&[CounterEvent::Incremented]))
         .await;
-    assert!(matches!(result.unwrap_err(), StoreError::Encode(_)));
+    assert!(matches!(result.unwrap_err(), RepositoryError::Encode(_)));
 }
 
 #[tokio::test]
@@ -499,8 +499,8 @@ async fn d1_decode_failure_mid_stream_returns_codec_error() {
     let result: Result<AggregateRoot<Counter>, _> = es.load(TestId::new("counter-1")).await;
     assert!(result.is_err());
     assert!(
-        matches!(result.unwrap_err(), StoreError::Decode(_)),
-        "mid-stream decode failure must surface as StoreError::Decode"
+        matches!(result.unwrap_err(), RepositoryError::Decode(_)),
+        "mid-stream decode failure must surface as RepositoryError::Decode"
     );
 }
 
@@ -518,7 +518,7 @@ async fn d1_decode_failure_first_event_returns_codec_error() {
         .unwrap(); // encode works fine
 
     let result: Result<AggregateRoot<Counter>, _> = es.load(TestId::new("counter-1")).await;
-    assert!(matches!(result.unwrap_err(), StoreError::Decode(_)));
+    assert!(matches!(result.unwrap_err(), RepositoryError::Decode(_)));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -641,14 +641,14 @@ async fn d3_concurrent_saves_one_wins_one_conflicts() {
     assert_eq!(successes, 1, "exactly one writer should succeed");
     assert_eq!(failures, 1, "exactly one writer should fail with conflict");
 
-    // Conflict must surface as StoreError::Conflict, not wrapped in Adapter
+    // Conflict must surface as RepositoryError::Conflict, not wrapped in Adapter
     let err = match (result_a, result_b) {
         (Err(e), _) | (_, Err(e)) => e,
         _ => unreachable!("one result must be Err"),
     };
     assert!(
-        matches!(err, StoreError::Conflict { .. }),
-        "conflict should be StoreError::Conflict: {err:?}"
+        matches!(err, RepositoryError::Conflict { .. }),
+        "conflict should be RepositoryError::Conflict: {err:?}"
     );
 }
 
@@ -1141,13 +1141,13 @@ async fn d8_codec_encode_error_is_store_error_codec() {
         .save(&mut agg, &save_events(&[CounterEvent::Incremented]))
         .await
     {
-        Err(StoreError::Encode(inner)) => {
+        Err(RepositoryError::Encode(inner)) => {
             assert!(
                 inner.to_string().contains("encode limit"),
                 "inner error should describe encode failure: {inner}"
             );
         }
-        other => panic!("expected StoreError::Encode, got: {other:?}"),
+        other => panic!("expected RepositoryError::Encode, got: {other:?}"),
     }
 }
 
@@ -1165,10 +1165,10 @@ async fn d8_codec_decode_error_is_store_error_codec() {
 
     let result: Result<AggregateRoot<Counter>, _> = es.load(TestId::new("counter-1")).await;
     match result {
-        Err(StoreError::Decode(inner)) => {
+        Err(RepositoryError::Decode(inner)) => {
             assert!(inner.to_string().contains("decode limit"));
         }
-        other => panic!("expected StoreError::Decode, got: {other:?}"),
+        other => panic!("expected RepositoryError::Decode, got: {other:?}"),
     }
 }
 
@@ -1194,8 +1194,8 @@ async fn d8_concurrency_conflict_should_be_store_error_conflict_not_adapter() {
         .unwrap_err();
 
     assert!(
-        matches!(err, StoreError::Conflict { .. }),
-        "concurrency conflict must be StoreError::Conflict, not wrapped in Adapter. Got: {err:?}"
+        matches!(err, RepositoryError::Conflict { .. }),
+        "concurrency conflict must be RepositoryError::Conflict, not wrapped in Adapter. Got: {err:?}"
     );
 }
 
@@ -1232,7 +1232,7 @@ async fn d8_rehydration_limit_exceeded_is_store_error_kernel() {
     // Load 6 events with MAX_REHYDRATION_EVENTS=5 → fails at version 6
     let result: Result<AggregateRoot<TinyAggregate>, _> = es.load(TestId::new("counter-1")).await;
     match result {
-        Err(StoreError::Kernel(KernelError::RehydrationLimitExceeded { max, .. })) => {
+        Err(RepositoryError::Kernel(KernelError::RehydrationLimitExceeded { max, .. })) => {
             assert_eq!(max, 5);
         }
         other => panic!("expected RehydrationLimitExceeded, got: {other:?}"),

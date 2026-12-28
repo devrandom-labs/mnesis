@@ -14,7 +14,6 @@ use bytes::Bytes;
 use futures::stream;
 use mnesis::{ErrorId, Version};
 use mnesis_store::PendingBatch;
-use mnesis_store::StreamKey;
 use mnesis_store::envelope::{EnvelopeError, PendingEnvelope, PersistedEnvelope};
 use mnesis_store::error::AppendError;
 use mnesis_store::import::{
@@ -24,6 +23,7 @@ use mnesis_store::store::{AllPosition, RawEventStore};
 use mnesis_store::value::SchemaVersion;
 use mnesis_store::wake::WakeSource;
 use mnesis_store::wire::{FrameOffsets, WireError, encode_frame};
+use mnesis_store::{ErrorProvenance, StoreError, StreamKey};
 use mnesis_wake::{NotifyError, StreamNotifiers, WakeReg};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -43,6 +43,17 @@ enum ToyError {
     PositionOverflow,
     #[error("stream version overflow")]
     VersionOverflow,
+}
+
+/// Every variant is damage or an exhausted counter: a repeat fails again.
+impl StoreError for ToyError {
+    fn provenance(&self) -> ErrorProvenance {
+        match self {
+            Self::Wire(_) | Self::Envelope(_) | Self::PositionOverflow | Self::VersionOverflow => {
+                ErrorProvenance::Store
+            }
+        }
+    }
 }
 
 /// Why a batch failed sequential validation. Overflow is deliberately its
@@ -214,7 +225,7 @@ impl RawEventStore for ToyStore {
                     .checked_add(1)
                     .ok_or(AppendError::Store(ToyError::PositionOverflow))?;
                 last = ToyPos(pos);
-                staged.push(stage(env, last, id).map_err(AppendError::Store)?);
+                staged.push(stage(env, last, id).map_err(AppendError::from_store)?);
             }
             inner.next_pos = pos;
             inner

@@ -73,6 +73,16 @@ mnesis_store_testing::conformance_state_table_lifecycle! {
 }
 
 #[cfg(feature = "projection")]
+mod table_batches {
+    use super::{Version, open_fresh};
+
+    mnesis_store_testing::conformance_table_batches! {
+        factory: open_fresh,
+        positions: (Version::new(1).unwrap(), Version::new(3).unwrap()),
+    }
+}
+
+#[cfg(feature = "projection")]
 mod atomic_projection_version {
     use super::{Version, open_fresh};
 

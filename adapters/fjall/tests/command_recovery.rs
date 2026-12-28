@@ -14,8 +14,8 @@ use mnesis_fjall::{AllIndex, FjallError, FjallStore, GlobalSeq, MAX_STREAM_ID_LE
 use mnesis_store::envelope::pending_envelope;
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome,
-    CommandReceipt, CommandWrite, GuardedWrite, PolicyChange, PolicyInbox, PolicyRevision,
-    PolicyValue, Recording,
+    CommandReceipt, CommandWrite, GuardedWrite, InboxError, PolicyChange, PolicyInbox,
+    PolicyRevision, PolicyValue, Recording,
 };
 use mnesis_store::{AppendError, Payload, PendingBatch, RawEventStore, SchemaVersion, StreamKey};
 use std::io::Write;
@@ -168,7 +168,7 @@ async fn present_zero_head_is_corruption_for_policy_operations() {
     };
     assert!(matches!(
         reopened.read_policy(&stream, Some(missing)).await,
-        Err(FjallError::CorruptMeta { .. })
+        Err(InboxError::Store(FjallError::CorruptMeta { .. }))
     ));
     let write = GuardedWrite {
         key: missing,
@@ -237,11 +237,11 @@ async fn policy_rows_reject_malformed_counters_and_native_key_overflow() {
     ] {
         assert!(matches!(
             store.read_policy(&id, None).await,
-            Err(FjallError::InvalidKey { .. })
+            Err(InboxError::Store(FjallError::InvalidKey { .. }))
         ));
         assert!(matches!(
             store.compare_policy(&id, None, value()).await,
-            Err(FjallError::InvalidKey { .. })
+            Err(InboxError::Store(FjallError::InvalidKey { .. }))
         ));
     }
     store.close().await.unwrap();
@@ -261,11 +261,11 @@ async fn policy_rows_reject_malformed_counters_and_native_key_overflow() {
         let stream = StreamKey::from_slice(id);
         assert!(matches!(
             reopened.read_policy(&stream, None).await,
-            Err(FjallError::CorruptMeta { .. })
+            Err(InboxError::Store(FjallError::CorruptMeta { .. }))
         ));
         assert!(matches!(
             reopened.compare_policy(&stream, None, value()).await,
-            Err(FjallError::CorruptMeta { .. })
+            Err(InboxError::Store(FjallError::CorruptMeta { .. }))
         ));
     }
     let max = StreamKey::from_slice(b"max");
@@ -370,7 +370,10 @@ async fn corrupt_record_fails_closed_without_reexecuting_the_command() {
     corrupt_record(dir.path());
     let reopened = FjallStore::builder(dir.path()).open().unwrap();
     let lookup = reopened.lookup_command(&stream, KEY).await;
-    assert!(matches!(lookup, Err(FjallError::CorruptMeta { .. })));
+    assert!(matches!(
+        lookup,
+        Err(InboxError::Store(FjallError::CorruptMeta { .. }))
+    ));
     let result = reopened
         .commit_command(
             &stream,

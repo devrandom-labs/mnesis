@@ -7,23 +7,15 @@ use sqlx::postgres::PgPoolOptions;
 use crate::Limits;
 use crate::error::PostgresError;
 use crate::schema;
+use crate::session::{PostgresSessionLimits, SessionProfile};
 use crate::store::PostgresStore;
-
-/// Replace only the unsafe `off` commit mode and an unbounded (`0`)
-/// `idle_in_transaction_session_timeout`; every stronger or explicit non-zero
-/// configured setting stays. `false` makes changes last for the session.
-const ENSURE_SESSION_GUARDS_SQL: &str = "SELECT \
-     CASE WHEN pg_catalog.current_setting('synchronous_commit') OPERATOR(pg_catalog.=) 'off' \
-          THEN pg_catalog.set_config('synchronous_commit', 'on', false) END, \
-     CASE WHEN pg_catalog.current_setting('idle_in_transaction_session_timeout') OPERATOR(pg_catalog.=) '0' \
-          THEN pg_catalog.set_config('idle_in_transaction_session_timeout', '30s', false) END";
 
 const MIGRATION_CONNECTIONS: u32 = 1;
 const MIN_RUNTIME_CONNECTIONS: u32 = 2;
-const STANDARD_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+const STANDARD_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Finite ceiling (`1 year`) preventing `Instant::now() + acquire_timeout` arithmetic
 /// overflow inside `sqlx` when callers pass an unbounded timeout such as [`Duration::MAX`].
-const MAX_ACQUIRE_TIMEOUT: Duration = Duration::from_hours(8_760);
+const ACQUIRE_LIMIT_CEILING: Duration = Duration::from_hours(8_760);
 
 /// A connection pool capacity of at least two.
 ///
@@ -70,17 +62,25 @@ impl Default for PostgresPoolSize {
 pub struct PostgresPoolConfig {
     /// Most connections open at once, including the dedicated listener.
     pub max_connections: PostgresPoolSize,
-    /// Longest wait for a connection, including establishing a new one.
+    /// Longest wait for a connection, including establishing a new one. Set it
+    /// below the shortest deadline of any caller, so the caller learns that its
+    /// call never started instead of giving up first.
     pub acquire_timeout: Duration,
+    /// Server-side limits for each connection. They apply to a setting the
+    /// server, role or URL leaves disabled; a configured one stays.
+    pub session: PostgresSessionLimits,
 }
 
 impl PostgresPoolConfig {
-    /// [`PostgresPoolSize::DEFAULT`] connections and a 30-second acquire timeout.
+    /// [`PostgresPoolSize::DEFAULT`] connections, a 1.5-second acquire timeout
+    /// and [`PostgresSessionLimits::standard`] (`1.5 s + 2.5 s = 4.0 s < 5.0 s`
+    /// default caller timeout).
     #[must_use]
     pub const fn standard() -> Self {
         Self {
             max_connections: PostgresPoolSize::DEFAULT,
             acquire_timeout: STANDARD_ACQUIRE_TIMEOUT,
+            session: PostgresSessionLimits::standard(),
         }
     }
 }
@@ -93,26 +93,65 @@ impl Default for PostgresPoolConfig {
 
 /// Clamp `acquire_timeout` so `Instant::now() + timeout` inside `sqlx` cannot overflow.
 fn bounded_acquire_timeout(acquire_timeout: Duration) -> Duration {
-    acquire_timeout.min(MAX_ACQUIRE_TIMEOUT)
+    acquire_timeout.min(ACQUIRE_LIMIT_CEILING)
 }
 
-/// Pool options that apply [`ENSURE_SESSION_GUARDS_SQL`] to every new session,
-/// including replacements for lost connections.
-fn durable_pool_options(max_connections: u32, acquire_timeout: Duration) -> PgPoolOptions {
+/// Pool options that apply `profile` to every new session, including
+/// replacements for lost connections.
+fn guarded_pool_options(
+    max_connections: u32,
+    acquire_timeout: Duration,
+    profile: SessionProfile,
+) -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(max_connections)
         .acquire_timeout(bounded_acquire_timeout(acquire_timeout))
-        .after_connect(|connection, _metadata| {
-            Box::pin(async move {
-                sqlx::query(ENSURE_SESSION_GUARDS_SQL)
-                    .execute(connection)
-                    .await?;
-                Ok(())
-            })
-        })
+        .after_connect(move |connection, _metadata| Box::pin(profile.apply(connection)))
+}
+
+/// Whether an administrator applied [`PostgresStore::AUTOVACUUM_SQL`], judged by
+/// its busiest table.
+#[cfg(feature = "tracing")]
+const IS_TUNED_SQL: &str = "SELECT EXISTS (SELECT FROM pg_catalog.pg_class c, \
+     LATERAL pg_catalog.pg_options_to_table(c.reloptions) AS opt \
+     WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass('mnesis.checkpoints') \
+     AND opt.option_name OPERATOR(pg_catalog.=) 'autovacuum_vacuum_threshold')";
+
+/// Make an untuned production database visible without refusing it.
+#[cfg(feature = "tracing")]
+async fn report_tuning(pool: &PgPool) {
+    match sqlx::query_scalar::<_, bool>(IS_TUNED_SQL)
+        .fetch_one(pool)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => tracing::info!(name: "mnesis.postgres.tuning", outcome = "untuned",
+            "recommended autovacuum settings are not applied; see PostgresStore::AUTOVACUUM_SQL"),
+        // Advice only: the connection already served schema validation.
+        Err(_) => tracing::debug!(name: "mnesis.postgres.tuning", outcome = "unknown"),
+    }
 }
 
 impl PostgresStore {
+    /// The storage parameters this adapter recommends, for an operator to
+    /// review and run. Idempotent. Not part of the versioned schema.
+    pub const AUTOVACUUM_SQL: &'static str = include_str!("../tuning/autovacuum.sql");
+
+    /// Run [`AUTOVACUUM_SQL`](Self::AUTOVACUUM_SQL) with an administrative
+    /// pool. Safe to repeat, and safe while clients are connected: setting
+    /// these parameters does not block reads or writes.
+    ///
+    /// # Errors
+    /// [`PostgresError::Sqlx`] if a statement fails. The statements are sent
+    /// together and run in one transaction, so a failure changes no setting.
+    pub async fn tune_autovacuum(pool: &PgPool) -> Result<(), PostgresError> {
+        sqlx::raw_sql(Self::AUTOVACUUM_SQL)
+            .execute(pool)
+            .await
+            .map_err(PostgresError::Sqlx)?;
+        Ok(())
+    }
+
     /// Install or upgrade the owned schema using an administrative pool.
     /// Stop old clients before upgrading. Runtime open
     /// validates the installed schema without requiring DDL permissions.
@@ -137,10 +176,14 @@ impl PostgresStore {
     /// Returns connection errors and every error of [`migrate`](Self::migrate),
     /// with the same partial-progress and retry rules.
     pub async fn migrate_url(url: &str) -> Result<(), PostgresError> {
-        let pool = durable_pool_options(MIGRATION_CONNECTIONS, STANDARD_ACQUIRE_TIMEOUT)
-            .connect(url)
-            .await
-            .map_err(PostgresError::Sqlx)?;
+        let pool = guarded_pool_options(
+            MIGRATION_CONNECTIONS,
+            STANDARD_ACQUIRE_TIMEOUT,
+            SessionProfile::Migration,
+        )
+        .connect(url)
+        .await
+        .map_err(PostgresError::Sqlx)?;
         let outcome = schema::migrate(&pool).await;
         pool.close().await;
         outcome
@@ -160,10 +203,9 @@ impl PostgresStore {
     /// validate the explicitly migrated schema.
     ///
     /// Every pooled session with `synchronous_commit` set to `off` is raised to
-    /// `on`, and every session with an unbounded (`0`)
-    /// `idle_in_transaction_session_timeout` is raised to `30s`; explicit non-off
-    /// and non-zero settings are kept. The store owns this pool: shut it down
-    /// with [`close`](Self::close).
+    /// `on`, and every limit of [`PostgresPoolConfig::session`] that a session
+    /// leaves disabled (`0`) is set; explicit non-off and non-zero settings are
+    /// kept. The store owns this pool: shut it down with [`close`](Self::close).
     ///
     /// # Errors
     ///
@@ -174,9 +216,10 @@ impl PostgresStore {
         pool_config: PostgresPoolConfig,
         limits: Limits,
     ) -> Result<Self, PostgresError> {
-        let pool = durable_pool_options(
+        let pool = guarded_pool_options(
             pool_config.max_connections.get(),
             pool_config.acquire_timeout,
+            SessionProfile::Runtime(pool_config.session),
         )
         .connect(url)
         .await
@@ -184,7 +227,10 @@ impl PostgresStore {
         let opened = Self::open(pool.clone(), limits, true).await;
         if opened.is_err() {
             pool.close().await;
+            return opened;
         }
+        #[cfg(feature = "tracing")]
+        report_tuning(&pool).await;
         opened
     }
 
@@ -195,10 +241,16 @@ impl PostgresStore {
     /// the dedicated listener alongside data queries. Its session settings are
     /// used as configured, and [`close`](Self::close) leaves it open.
     ///
+    /// Opening checks that one connection enforces every limit of
+    /// [`PostgresSessionLimits`]. That is one connection, not the pool: call
+    /// [`PostgresSessionLimits::apply`] in the pool's `after_connect` to make it
+    /// true for all of them.
+    ///
     /// # Errors
     ///
-    /// Returns [`PostgresError::PoolCapacity`] for an undersized pool, or
-    /// a database or schema-validation error if the installed schema is unusable.
+    /// Returns [`PostgresError::PoolCapacity`] for an undersized pool,
+    /// [`PostgresError::SessionLimits`] for a session without limits, or a
+    /// database or schema-validation error if the installed schema is unusable.
     pub async fn from_pool(pool: PgPool) -> Result<Self, PostgresError> {
         Self::from_pool_with_limits(pool, Limits::default()).await
     }
@@ -206,8 +258,7 @@ impl PostgresStore {
     /// Build from a shared pool with explicit read/write resource limits.
     ///
     /// # Errors
-    /// Returns [`PostgresError::PoolCapacity`] for an undersized pool, or
-    /// a database or schema-validation error if the installed schema is unusable.
+    /// Returns the errors of [`from_pool`](Self::from_pool).
     pub async fn from_pool_with_limits(
         pool: PgPool,
         limits: Limits,
@@ -239,6 +290,9 @@ mod tests {
             bounded_acquire_timeout(Duration::from_secs(5)),
             Duration::from_secs(5)
         );
-        assert_eq!(bounded_acquire_timeout(Duration::MAX), MAX_ACQUIRE_TIMEOUT);
+        assert_eq!(
+            bounded_acquire_timeout(Duration::MAX),
+            ACQUIRE_LIMIT_CEILING
+        );
     }
 }

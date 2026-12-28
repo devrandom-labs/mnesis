@@ -8,6 +8,12 @@
     reason = "native database test assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 use std::num::{NonZeroU32, NonZeroU64};
 use std::pin::pin;
 #[cfg(feature = "projection")]
@@ -17,7 +23,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use mnesis::Version;
-use mnesis_postgres::{Limits, PgAllPos, PostgresError, PostgresStore};
+use mnesis_postgres::{Limits, PgAllPos, PostgresError, PostgresSessionLimits, PostgresStore};
 #[cfg(feature = "projection")]
 use mnesis_store::checkpoint::{
     CheckpointHydrated, CheckpointMode, CheckpointStore, CheckpointWrite,
@@ -25,11 +31,13 @@ use mnesis_store::checkpoint::{
 use mnesis_store::envelope::{PendingBatch, pending_envelope};
 use mnesis_store::store::AllWatermarkStore;
 #[cfg(feature = "projection")]
-use mnesis_store::table::{AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch};
 use mnesis_store::table::{
-    CommittedBatch, ExpectedEntry, ExpiredCursor, ExpiryTick, MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN,
-    ScanLimit, StateTableStore, TableBatch, TableEntry, TableError, TableKey, TableRange,
-    TableRejection,
+    AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch, TableBatchesError,
+};
+use mnesis_store::table::{
+    CommittedBatch, ExpectedEntry, ExpiredCursor, ExpiryTick, KeyConflict, MAX_TABLE_ID_LEN,
+    MAX_TABLE_KEY_LEN, ScanLimit, StateTableStore, TableBatch, TableEntry, TableError, TableKey,
+    TableRange, TableRejection,
 };
 use mnesis_store::{RawEventStore, StreamKey};
 use sqlx::PgPool;
@@ -39,8 +47,8 @@ use tokio::sync::Barrier;
 use tokio::time::timeout;
 
 async fn fixture() -> Option<(PostgresStore, PgPool)> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    let pool = PgPoolOptions::new()
+    let url = database::url()?;
+    let pool = limits::pool_options()
         .max_connections(12)
         .connect(&url)
         .await
@@ -353,10 +361,10 @@ async fn assert_projection_rebuild_overflow_rolls_back_clear(
         .unwrap_err();
     assert!(matches!(
         proj_err,
-        AtomicCheckpointError::TableRejected {
+        AtomicCheckpointError::Tables(TableBatchesError::TableRejected {
             ref table,
             rejection: TableRejection::RevisionOverflow,
-        } if table == proj_clear_tbl
+        }) if table == proj_clear_tbl
     ));
     assert_eq!(
         store
@@ -479,6 +487,7 @@ async fn verify_readonly_session_reads(
         .max_connections(4)
         .after_connect(|conn, _| {
             Box::pin(async move {
+                PostgresSessionLimits::standard().apply(&mut *conn).await?;
                 sqlx::query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
                     .execute(conn)
                     .await?;
@@ -584,7 +593,7 @@ async fn verify_unwritten_table_creates_no_orphan_key(
             .commit_table_batch(unwritten_max, &failing_put.build().unwrap())
             .await,
         Err(TableError::Rejected(TableRejection::Conflict {
-            actual: None,
+            first: KeyConflict { actual: None, .. },
             ..
         }))
     ));
@@ -817,7 +826,7 @@ async fn limits_bytes_exact_boundary_protects_writes_and_reads_and_short_circuit
     drop(writer);
 
     let url = std::env::var("DATABASE_URL").unwrap();
-    let limited_pool = PgPoolOptions::new()
+    let limited_pool = limits::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -981,7 +990,9 @@ async fn assert_closed_pool_short_circuits_entry_too_large_and_future_cursor(
         .await;
     assert!(matches!(
         touched_pool,
-        Err(TableError::Store(PostgresError::Sqlx(_)))
+        Err(TableError::NotApplied(PostgresError::Sqlx(
+            sqlx::Error::PoolClosed
+        )))
     ));
 }
 
@@ -1030,13 +1041,13 @@ async fn assert_closed_pool_rejects_oversized_put(
             .unwrap_err();
         assert!(matches!(
             p_err,
-            AtomicCheckpointError::TableRejected {
+            AtomicCheckpointError::Tables(TableBatchesError::TableRejected {
                 rejection: TableRejection::EntryTooLarge {
                     actual,
                     limit: 64,
                 },
                 ..
-            } if actual == expected_actual
+            }) if actual == expected_actual
         ));
     }
 }
@@ -1244,6 +1255,7 @@ async fn empty_batch_skips_state_entries_read_and_non_2200h_put_failure_stays_sq
         .max_connections(4)
         .after_connect(|conn, _| {
             Box::pin(async move {
+                PostgresSessionLimits::standard().apply(&mut *conn).await?;
                 sqlx::query("SET ROLE mnesis_no_state_rw")
                     .execute(conn)
                     .await?;

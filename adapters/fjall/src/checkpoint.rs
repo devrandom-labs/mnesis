@@ -147,17 +147,17 @@ impl<P: Position> CheckpointStore<Vec<u8>, P> for Storage {
         id: &impl Id,
         write: CheckpointWrite<'_, Vec<u8>, P>,
     ) -> Result<NonZeroU64, CheckpointError<Self::Error>> {
-        let record = prepare(id, &write).map_err(CheckpointError::Store)?;
+        let record = prepare(id, &write).map_err(CheckpointError::from_store)?;
         let revision = {
             let mut tx = self.write_tx();
             let metadata = self
                 .checkpoint_metadata(&tx, id)
-                .map_err(CheckpointError::Store)?;
+                .map_err(CheckpointError::from_store)?;
             let next = write.next_revision(metadata)?;
             self.stage_checkpoint::<P>(&mut tx, id, next, record);
             tx.commit()
                 .map_err(FjallError::Io)
-                .map_err(CheckpointError::Store)?;
+                .map_err(CheckpointError::from_store)?;
             next
         };
         Ok(revision)

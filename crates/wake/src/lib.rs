@@ -64,6 +64,7 @@ use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::watch;
 
+use mnesis_store::error::{ErrorProvenance, StoreError};
 use mnesis_store::wake::{WakeRegistration, WakeSource};
 
 /// Errors produced by [`StreamNotifiers`].
@@ -78,6 +79,15 @@ pub enum NotifyError {
     /// arithmetic-safety rule (no bare arithmetic, no silent saturation).
     #[error("live-subscriber count overflow for a single stream")]
     SubscriberOverflow,
+}
+
+/// A refused registration changes nothing, and passes once a subscriber leaves.
+impl StoreError for NotifyError {
+    fn provenance(&self) -> ErrorProvenance {
+        match self {
+            Self::SubscriberOverflow => ErrorProvenance::NotApplied,
+        }
+    }
 }
 
 /// In-memory, per-stream wake registry. Cheap to share via `Arc`.

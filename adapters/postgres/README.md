@@ -88,32 +88,67 @@ profiles stay under the completion PRD.
 
 ## Deadlines and shutdown
 
-Configure deadlines on the caller's pool and native connection options:
+Every session a store uses needs four server-side limits, because PostgreSQL
+disables each of them by default. `PostgresSessionLimits::standard()` sets:
+
+| Setting | Value | What it ends |
+|---|---|---|
+| `lock_timeout` | 1 s | One wait for a lock, including the adapter's advisory locks |
+| `statement_timeout` | 2.5 s | One statement (`1.5 s acquire + 2.5 s statement = 4.0 s < 5.0 s`) |
+| `idle_in_transaction_session_timeout` | 30 s | A transaction whose client went silent; its locks are released |
+| `client_connection_check_interval` | 1 s | A statement running for a client that is gone |
+
+These values are engineering defaults, not measured ones. Choose your own from
+your workload with `PostgresSessionLimits::new`, which requires a lock limit
+shorter than the statement limit.
+
+`connect` and `connect_with` apply `PostgresPoolConfig::session` to each session
+they open. A limit fills only a setting that is `0`; a value already configured
+on the server, role or URL stays. `from_pool` and `from_pool_with_limits` never
+change the caller's sessions. They read one connection and return
+`PostgresError::SessionLimits` if a limit is missing, so apply the limits to
+every connection yourself:
 
 ```rust,ignore
-let options = options.options([
-    ("statement_timeout", "5s"),
-    ("lock_timeout", "1s"),
-]);
 let pool = PgPoolOptions::new()
     .max_connections(8)
     .acquire_timeout(Duration::from_secs(2))
+    .after_connect(|connection, _| {
+        Box::pin(PostgresSessionLimits::standard().apply(connection))
+    })
     .connect_with(options)
     .await?;
 ```
 
-These values illustrate configuration; choose deployment limits from measured
-workloads. Acquisition covers pool admission and connection establishment.
-Statement timeout covers server work; lock timeout covers each lock wait.
-Set a shorter lock limit when distinguishing lock contention from statement
-execution matters. Configure migration deadlines separately for maintenance.
+A later `after_connect` replaces the earlier one. `migrate` and `migrate_url` do
+not require these limits; configure maintenance deadlines separately.
+
+A write waits at most `acquire_timeout` for a connection, then at most
+`statement_timeout` for each statement. Set `acquire_timeout` below the shortest
+deadline of any caller, so the caller learns that its call never started instead
+of giving up first.
 
 Native tests exercise exhausted pools, blocked startup and appends, and a
 statement deadline after an insert has been staged. Those errors occur before
-COMMIT and roll back their event/key changes. Their classification does not
-apply to an interrupted COMMIT or a caller timeout after commit: reconcile those
+COMMIT and roll back their event/key changes, so they are `NotApplied` (see
+[What a failure proves](#what-a-failure-proves)). That does not cover an interrupted COMMIT or a caller timeout after commit: reconcile those
 outcomes under the rules below. Read errors may be native connection failures
 before an acquisition deadline expires.
+
+## What a failure proves
+
+The error enums of `mnesis-store` separate `NotApplied` from `Store`.
+`NotApplied` means the call changed nothing and its cause can pass by itself, so
+the same call can be repeated. This adapter reports it only for:
+
+- a pool that timed out or is closed, or a lost connection, before `COMMIT`;
+- SQLSTATE class `08`, `25P03`, `40001`, `40P01`, `53300`, `55P03`, `57014`,
+  `57P01`, `57P02` and `57P03`, before `COMMIT`;
+- `40001` and `40P01` in answer to `COMMIT`, which prove a rollback.
+
+Everything else is `Store`: `CommitUnknown`, missing tables, refused privileges,
+violated constraints, rows that do not decode, and any code not listed. Never
+repeat one of these blindly.
 
 Opening validates the schema before returning. The listener starts in the
 background; opening does not promise its first LISTEN has completed. Reads and
@@ -192,7 +227,8 @@ replacement connections. They change no other mode or explicit non-zero timeout:
 `idle_in_transaction_session_timeout` is preserved. Bounding idle write
 transactions prevents abandoned sessions from pinning `pg_snapshot_xmin` (blocking
 `await_readable_head`) or delaying `VACUUM`. The change is limited to those
-sessions; server, database and role defaults are untouched. `fsync=off` and
+sessions; server, database and role defaults are untouched. `connect` and
+`connect_with` also apply the other [session limits](#deadlines-and-shutdown). `fsync=off` and
 `full_page_writes=off` are server settings that a session cannot repair, so they
 still reject. `migrate`, `from_pool` and `from_pool_with_limits` use the caller's
 sessions as configured and reject `synchronous_commit=off`.
@@ -235,13 +271,16 @@ The URL functions need no direct `sqlx` dependency:
 
 ```rust,ignore
 use std::time::Duration;
-use mnesis_postgres::{Limits, PostgresPoolConfig, PostgresPoolSize, PostgresStore};
+use mnesis_postgres::{
+    Limits, PostgresPoolConfig, PostgresPoolSize, PostgresSessionLimits, PostgresStore,
+};
 
 PostgresStore::migrate_url(&migration_url).await?;
 
 let config = PostgresPoolConfig {
     max_connections: PostgresPoolSize::new(8).ok_or("pool needs two connections")?,
     acquire_timeout: Duration::from_secs(2),
+    session: PostgresSessionLimits::standard(),
 };
 let store = PostgresStore::connect_with(&runtime_url, config, Limits::default()).await?;
 // ... use the store, then drop its clones ...
@@ -250,7 +289,8 @@ store.close().await?;
 
 `PostgresPoolSize` rejects fewer than two connections, because the listener
 occupies one. `PostgresStore::connect(url)` uses `PostgresPoolConfig::standard()`
-(10 connections, 30-second acquire timeout) and default `Limits`.
+(10 connections, 3-second acquire timeout, standard session limits) and default
+`Limits`.
 
 `connect`, `connect_with`, `from_pool` and `from_pool_with_limits` validate
 migration checksums and the installed shape without changing the schema. They
@@ -292,6 +332,56 @@ maintenance before retrying. Foreign `public.events` views are rejected and
 preserved. Never rewrite an applied migration checksum. Snapshot and
 projection capabilities share raw key identity; a key alone does not prove
 that an event stream exists.
+
+## Autovacuum tuning
+
+`checkpoints`, `authorities`, `inbox_policies` and `snapshots` are rewritten in
+place. `tuning/autovacuum.sql`, also available as `PostgresStore::AUTOVACUUM_SQL`,
+holds storage parameters that vacuum the first three after a fixed number of dead
+rows and `snapshots` after 200 plus 2% of its rows. An administrator reviews and
+runs it, or calls:
+
+```rust,ignore
+PostgresStore::tune_autovacuum(&administrative_pool).await?;
+```
+
+The script is not a migration: the schema version stays at 9, and a tuned and an
+untuned database both open. It runs in one transaction, can be repeated, and does
+not block readers or writers. With the `tracing` feature, `connect` logs
+`mnesis.postgres.tuning` once when the settings are missing. `state_entries` is
+not in the script, because migration 9 owns its settings and opening validates
+them.
+
+Measure before you apply the script. `cargo bench -p mnesis-postgres --features
+projection --bench autovacuum` compares PostgreSQL's defaults with migration 9
+plus the script, at full write speed and with `autovacuum_naptime = 1s`. Ranges
+over three runs of 10 to 12 seconds per fixture on an Apple M4 Pro with
+PostgreSQL 18.6:
+
+| Table | Rows | Size | Defaults | Tuned |
+|---|---:|---|---:|---:|
+| `checkpoints` | 16 | heap | 376–504 KiB | 624–1,160 KiB |
+| `checkpoints` | 4,000 | heap | 2,136–2,344 KiB | 2,392–2,632 KiB |
+| `state_entries` (job queue) | 4,096 | heap | 17–58 MiB | 10–54 MiB |
+| `state_entries` (job queue) | 4,096 | indexes | 22–24 MiB | 13–24 MiB |
+
+With either setting at least 97% of
+its updates were heap-only, which PostgreSQL cleans up without a vacuum, and `fillfactor = 70` leaves space free on purpose; `checkpoints` uses a 50-row threshold so small tables never trigger later than PostgreSQL's 50-row default floor. The
+`state_entries` settings from migration 9 gave a smaller heap in all six fixture
+pairs and smaller indexes in five, but the ranges overlap. The values for `authorities`, `inbox_policies` and `snapshots` are
+not measured.
+
+## State tables and locks
+
+A batch locks each key it names, up to `WHOLE_TABLE_LOCK_ABOVE_KEYS` (64)
+distinct keys across its conditions, puts and deletes. Above that, or with any
+`DeleteRange`, it locks the whole table and every other writer of that table
+waits. `StateTableStore::point_lock_keys` returns the same number, so a caller
+can size its batches without naming this adapter. A batch of 64 rows that also
+deletes a second key for each row touches 128 keys.
+
+`commit_table_batches` commits batches for several tables in one transaction. It
+takes every lock first, in one global order.
 
 ## Atomic writes
 

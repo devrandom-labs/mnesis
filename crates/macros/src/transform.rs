@@ -56,7 +56,7 @@ fn marker_name(ast: &ItemImpl) -> Result<&syn::Ident> {
             "transform marker impls cannot have generics or where clauses",
         ));
     }
-    if ast.trait_.is_some() || ast.unsafety.is_some() || ast.defaultness.is_some() {
+    if ast.trait_.is_some() || ast.unsafety.is_some() || ast.modifiers.require_empty().is_err() {
         return Err(Error::new_spanned(
             ast,
             "transforms requires a plain inherent impl",
@@ -97,7 +97,7 @@ fn validate_method(method: &ImplItemFn) -> Result<()> {
         ));
     }
     if signature.asyncness.is_some()
-        || signature.unsafety.is_some()
+        || !matches!(signature.safety, syn::Safety::Default)
         || signature.constness.is_some()
         || signature.abi.is_some()
         || signature.variadic.is_some()

@@ -1,5 +1,6 @@
 use mnesis::ErrorId;
 use mnesis_store::envelope::EnvelopeError;
+use mnesis_store::error::{ErrorProvenance, StoreError};
 use thiserror::Error;
 
 /// Format a `Display` value into a stack-allocated reason label, truncating
@@ -144,10 +145,155 @@ pub enum FjallError {
     Subscription(#[from] mnesis_wake::NotifyError),
 }
 
+impl StoreError for FjallError {
+    fn provenance(&self) -> ErrorProvenance {
+        match self {
+            Self::Subscription(source) => source.provenance(),
+            // Admission refused the call before the worker saw it, for a passing cause.
+            Self::WorkerQueueClosed(_) | Self::ScanCapacity(_) => ErrorProvenance::NotApplied,
+            // The worker may have run the job, or the engine failed locally.
+            Self::WorkerResponseCanceled(_)
+            | Self::WorkerPanicked { .. }
+            | Self::Io(_)
+            // Damage or an incompatible layout.
+            | Self::UnmarkedDatabase
+            | Self::InvalidManifest
+            | Self::UnsupportedLayout { .. }
+            | Self::IndexModeMismatch { .. }
+            | Self::CommandOutcome(_)
+            | Self::CorruptValue { .. }
+            | Self::EnvelopeCorrupt { .. }
+            | Self::CorruptMeta { .. }
+            // Lasting: the same call meets the same limit, input bound or setting again.
+            | Self::InvalidInput { .. }
+            | Self::InvalidKey { .. }
+            | Self::StateTooLarge { .. }
+            | Self::WorkerSpawn(_)
+            | Self::OutstandingHandles { .. }
+            | Self::ScanLengthOverflow
+            | Self::CommandScopeExhausted
+            | Self::VersionOverflow
+            | Self::GlobalSeqOverflow
+            | Self::AllIndexDisabled => ErrorProvenance::Store,
+            #[cfg(feature = "export")]
+            Self::WorkerTimer(_) | Self::ExportSessionIdOverflow => ErrorProvenance::Store,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test code")]
 mod tests {
     use super::*;
+    use mnesis_store::AppendError;
+    use mnesis_store::checkpoint::CheckpointError;
+    use mnesis_store::inbox::InboxError;
+    use mnesis_store::table::{TableBatchesError, TableError};
+    use mnesis_wake::NotifyError;
+    use tokio::sync::mpsc::error::{SendError, TrySendError};
+
+    /// Every variant that can be built without a live engine, with its class.
+    fn classified() -> Vec<(fn() -> FjallError, ErrorProvenance)> {
+        use ErrorProvenance::{NotApplied, Store};
+        vec![
+            (|| FjallError::WorkerQueueClosed(SendError(())), NotApplied),
+            (
+                || FjallError::ScanCapacity(TrySendError::Full(())),
+                NotApplied,
+            ),
+            (
+                || FjallError::ScanCapacity(TrySendError::Closed(())),
+                NotApplied,
+            ),
+            (
+                || FjallError::InvalidInput {
+                    stream_id: ErrorId::from_display(&"s"),
+                    version: 1,
+                    reason: reason_label(&"r"),
+                },
+                Store,
+            ),
+            (|| FjallError::InvalidKey { len: 0, max: 1 }, Store),
+            (
+                || FjallError::StateTooLarge {
+                    payload: 1,
+                    header: 1,
+                },
+                Store,
+            ),
+            (
+                || FjallError::Subscription(NotifyError::SubscriberOverflow),
+                NotApplied,
+            ),
+            (
+                || FjallError::WorkerSpawn(std::io::Error::other("spawn")),
+                Store,
+            ),
+            (
+                || FjallError::WorkerResponseCanceled(futures::channel::oneshot::Canceled),
+                Store,
+            ),
+            (
+                || FjallError::WorkerPanicked {
+                    message: reason_label(&"p"),
+                },
+                Store,
+            ),
+            (|| FjallError::OutstandingHandles { count: 2 }, Store),
+            (|| FjallError::ScanLengthOverflow, Store),
+            (|| FjallError::UnmarkedDatabase, Store),
+            (|| FjallError::InvalidManifest, Store),
+            (|| FjallError::UnsupportedLayout { version: 9 }, Store),
+            (
+                || FjallError::IndexModeMismatch {
+                    stored: crate::AllIndex::Denormalized,
+                    requested: crate::AllIndex::Disabled,
+                },
+                Store,
+            ),
+            (|| FjallError::CommandScopeExhausted, Store),
+            (|| FjallError::Io(fjall::Error::Poisoned), Store),
+            (
+                || FjallError::CorruptValue {
+                    stream_id: ErrorId::from_display(&"s"),
+                    version: None,
+                },
+                Store,
+            ),
+            (
+                || FjallError::CorruptMeta {
+                    stream_id: ErrorId::from_display(&"s"),
+                },
+                Store,
+            ),
+            (|| FjallError::VersionOverflow, Store),
+            (|| FjallError::GlobalSeqOverflow, Store),
+            (|| FjallError::AllIndexDisabled, Store),
+        ]
+    }
+
+    #[test]
+    fn variant_equals_provenance() {
+        for (build, expected) in classified() {
+            let name = format!("{:?}", build());
+            assert_eq!(build().provenance(), expected, "{name}");
+            let not_applied = expected == ErrorProvenance::NotApplied;
+            let chosen = [
+                matches!(TableError::from_store(build()), TableError::NotApplied(_)),
+                matches!(
+                    TableBatchesError::from_store(build()),
+                    TableBatchesError::NotApplied(_)
+                ),
+                matches!(
+                    CheckpointError::from_store(build()),
+                    CheckpointError::NotApplied(_)
+                ),
+                matches!(AppendError::from_store(build()), AppendError::NotApplied(_)),
+                matches!(InboxError::from_store(build()), InboxError::NotApplied(_)),
+            ];
+            assert_eq!(chosen, [not_applied; 5], "{name}");
+        }
+    }
 
     /// Verify `FjallError` satisfies the bounds required by `RawEventStore::Error`.
     #[test]

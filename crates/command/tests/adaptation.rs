@@ -14,7 +14,9 @@ use futures::TryStreamExt;
 use mnesis::{Aggregate, AggregateState, DomainEvent, Events, Handle, Message, Version, events};
 use mnesis_command::{Cause, CodecError, CommandProcessor, Error, Limits, Request};
 use mnesis_inmemory::InMemoryStore;
-use mnesis_store::{PendingBatch, RawEventStore, Store, StoreError, StreamKey, pending_envelope};
+use mnesis_store::{
+    PendingBatch, RawEventStore, RepositoryError, Store, StreamKey, pending_envelope,
+};
 use serde::{Deserialize, Serialize};
 
 #[path = "support/finish.rs"]
@@ -363,7 +365,7 @@ async fn corrupt_metadata(store: &Store<InMemoryStore>, mut value: serde_json::V
             .map(|_| ()),
     ] {
         assert!(
-            matches!(failure, Err(Error::Failed(cause)) if matches!(*cause, Cause::Store(StoreError::Decode(CodecError::Acceptance))))
+            matches!(failure, Err(Error::Failed(cause)) if matches!(*cause, Cause::Store(RepositoryError::Decode(CodecError::Acceptance))))
         );
     }
     assert_eq!(DECISIONS.load(Ordering::SeqCst), decisions);
@@ -419,7 +421,7 @@ async fn encoding_failures(store: &Store<InMemoryStore>) {
     assert!(oversized_record.encode().unwrap().len() < 4096);
     let failed_record = controller.submit(oversized_record).await;
     assert!(
-        matches!(failed_record, Err(Error::Failed(cause)) if matches!(*cause, Cause::Store(StoreError::Encode(CodecError::Bytes { source:Some(_) }))))
+        matches!(failed_record, Err(Error::Failed(cause)) if matches!(*cause, Cause::Store(RepositoryError::Encode(CodecError::Bytes { source:Some(_) }))))
     );
     assert_eq!(
         raw(store.raw(), b"oversized").await,

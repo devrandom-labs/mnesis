@@ -28,7 +28,7 @@ use mnesis::{ErrorId, Version};
 
 use crate::envelope::PendingBatch;
 use crate::envelope::{EnvelopeError, PendingEnvelope, PersistedEnvelope};
-use crate::error::AppendError;
+use crate::error::{AppendError, ErrorProvenance, StoreError};
 use crate::store::{AllPosition, RawEventStore};
 use crate::stream_id::StreamKey;
 use crate::wake::{WakeRegistration, WakeSource};
@@ -44,6 +44,14 @@ pub enum TestStoreError {
     /// Persisted envelope failed integrity validation.
     #[error("envelope integrity error in test store")]
     Envelope(#[from] EnvelopeError),
+}
+
+impl StoreError for TestStoreError {
+    fn provenance(&self) -> ErrorProvenance {
+        match self {
+            Self::Wire(_) | Self::Envelope(_) => ErrorProvenance::Store,
+        }
+    }
 }
 
 /// [`TestStore`]'s `$all` position — dense append order (a double need not
@@ -134,7 +142,7 @@ impl RawEventStore for TestStore {
             .iter()
             .map(persist)
             .collect::<Result<_, _>>()
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
         // The batch is non-empty, so the loop runs at least once and this seed
         // is always overwritten by a real assigned position before it is read.
         let mut last_assigned = TestAllPos::INITIAL;

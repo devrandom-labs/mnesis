@@ -5,7 +5,8 @@ use bytes::Bytes;
 use mnesis_inmemory::InMemoryStore;
 use mnesis_store::inbox::{
     CommandCommit, CommandKey, CommandLookup, CommandOutcome, GuardedCommit, GuardedWrite,
-    MAX_POLICY_BYTES, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision, PolicyValue,
+    InboxError, MAX_POLICY_BYTES, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
+    PolicyValue,
 };
 use mnesis_store::wake::WakeSource;
 use mnesis_store::{AppendError, Payload, RawEventStore, SchemaVersion, StreamKey};
@@ -44,7 +45,7 @@ impl PolicyInbox for Adapter {
         &self,
         stream: &StreamKey,
         key: Option<CommandKey>,
-    ) -> Result<PolicyRead<Self::AllPosition>, <Self as RawEventStore>::Error> {
+    ) -> Result<PolicyRead<Self::AllPosition>, InboxError<<Self as RawEventStore>::Error>> {
         let mut view = self.store.read_policy(stream, key).await?;
         if matches!(self.fault, Fault::Policy(Response::HidePolicy)) {
             view.policy = None;
@@ -57,7 +58,7 @@ impl PolicyInbox for Adapter {
         stream: &StreamKey,
         expected: Option<PolicyRevision>,
         value: PolicyValue,
-    ) -> Result<PolicyChange, <Self as RawEventStore>::Error> {
+    ) -> Result<PolicyChange, InboxError<<Self as RawEventStore>::Error>> {
         // Only the first installation is ordered. Later replacements run normally.
         let first = match self.fault {
             Fault::Policy(Response::FirstWriter(byte))

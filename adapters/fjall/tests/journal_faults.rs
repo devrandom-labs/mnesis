@@ -28,7 +28,7 @@ use mnesis_store::inbox::{
 use mnesis_store::state::SnapshotStore;
 use mnesis_store::table::{
     AtomicCheckpointError, AtomicProjectionStore, ExpiryTick, ScanLimit, ScopedTableBatch,
-    StateTableStore, TableBatch, TableError, TableKey,
+    StateTableStore, TableBatch, TableBatchesError, TableError, TableKey,
 };
 use mnesis_store::wake::{WakeRegistration, WakeSource};
 use mnesis_store::{Payload, PendingEnvelope, SchemaVersion};
@@ -64,6 +64,7 @@ fn journal_write_and_sync_failures_are_reported_without_partial_transactions() {
             "projection",
             "table",
             "table-projection",
+            "tables",
             "flush",
         ] {
             for policy in ["all", "data"] {
@@ -153,6 +154,14 @@ fn fault_table_batch(state: Vec<u8>) -> TableBatch {
             Some(ExpiryTick::from_raw(20)),
         )
         .put(tk(b"k_extra"), bytes::Bytes::from_static(&[42]), None);
+    batch.build().unwrap()
+}
+
+const SECOND_TABLE: &[u8] = b"t_second";
+
+fn second_table_batch() -> TableBatch {
+    let mut batch = TableBatch::builder();
+    batch.put(tk(b"k_second"), bytes::Bytes::from_static(&[43]), None);
     batch.build().unwrap()
 }
 
@@ -279,17 +288,20 @@ async fn fault_child(path: &Path) {
     let failure = attempt(&store, &id, &action).await.expect_err(&format!(
         "{operation}/{action}/{policy} must hit the injected syscall"
     ));
-    if operation == "sync" {
-        assert!(
-            matches!(failure, FjallError::Io(fjall::Error::Poisoned)),
-            "real persistence failure must poison Fjall: {failure:?}"
-        );
-    } else {
-        assert!(
-            matches!(failure, FjallError::Io(fjall::Error::Io(_))),
-            "large frame must fail during journal write_batch: {failure:?}"
-        );
-    }
+    assert!(
+        matches!(failure, FjallError::Io(fjall::Error::Io(_))),
+        "{operation} failure must surface the injected I/O error: {failure:?}"
+    );
+    // Poisoning is checked before any syscall, so an unpoisoned store would
+    // report the still-armed I/O fault here instead.
+    let rejected = store
+        .flush()
+        .await
+        .expect_err("a failed journal operation must poison Fjall");
+    assert!(
+        matches!(rejected, FjallError::Io(fjall::Error::Poisoned)),
+        "{operation} failure must poison Fjall: {rejected:?}"
+    );
     assert!(
         wake.now_or_never().is_none(),
         "failed writes must not announce success"
@@ -383,7 +395,7 @@ async fn attempt(store: &FjallStore, id: &StreamKey, action: &str) -> Result<(),
             CheckpointError::Store(source) => source,
             other => panic!("unexpected checkpoint rejection: {other:?}"),
         }),
-        "table" | "table-projection" => attempt_table_fault(store, action, state).await,
+        "table" | "table-projection" | "tables" => attempt_table_fault(store, action, state).await,
         "flush" => store.flush().await,
         _ => panic!("unknown fault action"),
     }
@@ -411,6 +423,26 @@ async fn attempt_table_fault(
             });
     }
     let batch = fault_table_batch(state.clone());
+    if action == "tables" {
+        let second = StreamKey::from_slice(SECOND_TABLE);
+        return store
+            .commit_table_batches(&[
+                ScopedTableBatch {
+                    table: &t_fault,
+                    batch: &batch,
+                },
+                ScopedTableBatch {
+                    table: &second,
+                    batch: &second_table_batch(),
+                },
+            ])
+            .await
+            .map(|_| ())
+            .map_err(|error| match error {
+                TableBatchesError::Store(source) => source,
+                other => panic!("unexpected table batches rejection: {other:?}"),
+            });
+    }
     <FjallStore as AtomicProjectionStore<GlobalSeq>>::commit_checkpoint_with_tables(
         store,
         &StreamKey::from_slice(b"ckpt_tp"),
@@ -430,7 +462,7 @@ async fn attempt_table_fault(
     .await
     .map(|_| ())
     .map_err(|error| match error {
-        AtomicCheckpointError::Store(source) => source,
+        AtomicCheckpointError::Tables(TableBatchesError::Store(source)) => source,
         other => panic!("unexpected atomic projection rejection: {other:?}"),
     })
 }
@@ -626,7 +658,17 @@ async fn check_table_recovery(store: &FjallStore, action: &str, operation: &str)
     );
     assert_eq!(tp_ckpt.0.get(), tp_ckpt.1.as_u64());
 
-    let may_recover_table = matches!(action, "table" | "table-projection") && operation == "sync";
+    let may_recover_table =
+        matches!(action, "table" | "table-projection" | "tables") && operation == "sync";
+    let second_row = store
+        .get_entry(&StreamKey::from_slice(SECOND_TABLE), &tk(b"k_second"))
+        .await
+        .unwrap();
+    assert_eq!(
+        second_row.map(|row| (row.revision.get(), row.value.to_vec())),
+        (action == "tables" && extra_row.is_some()).then(|| (4, vec![43])),
+        "a multi-table commit must recover both tables or neither"
+    );
     if let Some(extra) = extra_row {
         assert!(
             may_recover_table,
@@ -637,7 +679,8 @@ async fn check_table_recovery(store: &FjallStore, action: &str, operation: &str)
         if action == "table-projection" {
             assert_eq!(tp_ckpt.1.as_u64(), 2);
         }
-        assert_next_table_revision(store, &t_fault, 4).await;
+        let next = if action == "tables" { 5 } else { 4 };
+        assert_next_table_revision(store, &t_fault, next).await;
     } else {
         assert_eq!(seed_row.revision.get(), 1);
         assert_eq!(seed_row.expires_at, Some(ExpiryTick::from_raw(10)));

@@ -162,8 +162,7 @@ pub use envelope::{
     EnvelopeError, ForDecodeError, PendingBatch, PendingBatchIter, PendingEnvelope,
     PersistedEnvelope, pending_envelope,
 };
-pub use error::LoadWithError;
-pub use error::{AppendError, StoreError};
+pub use error::{AppendError, ErrorProvenance, LoadWithError, RepositoryError, StoreError};
 pub use execute::{CommandRepository, ExecuteError, Execution};
 #[cfg(feature = "export")]
 pub use export::{EventExporter, StreamLister};
@@ -199,12 +198,13 @@ pub use futures_core::Stream;
 #[cfg(feature = "subscription")]
 pub use subscription::Subscription;
 pub use table::{
-    AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, ExpectedEntry, ExpiredCursor,
-    ExpiredPage, ExpiryTick, KeyCondition, MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS,
-    MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ScanLimit,
-    ScanLimitError, ScopedTableBatch, StateTableStore, TableBatch, TableBatchBuildError,
-    TableBatchBuilder, TableEntry, TableError, TableIdError, TableKey, TableKeyError,
-    TableMutation, TablePage, TableRange, TableRangeError, TableRejection, validate_table_id,
+    AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, EntryHead, ExpectedEntry,
+    ExpiredCursor, ExpiredPage, ExpiryTick, KeyCondition, KeyConflict, MAX_TABLE_BATCH_CONDITIONS,
+    MAX_TABLE_BATCH_MUTATIONS, MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, MAX_TABLE_SCAN_BYTES,
+    MAX_TABLE_SCAN_LIMIT, ScanLimit, ScanLimitError, ScopedTableBatch, StateTableStore, TableBatch,
+    TableBatchBuildError, TableBatchBuilder, TableBatchesError, TableEntry, TableError,
+    TableIdError, TableKey, TableKeyError, TableMutation, TablePage, TableRange, TableRangeError,
+    TableRejection, check_all, validate_table_id,
 };
 pub use upcasting::{EventMorsel, TransformError};
 pub use value::{EventType, Metadata, Payload, SchemaVersion, ValueError};

@@ -7,6 +7,7 @@ use std::time::Duration;
 use mnesis_inmemory::InMemoryStore;
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
+    InboxError,
 };
 use mnesis_store::{AppendError, PendingBatch, RawEventStore, StreamKey, Version};
 use mnesis_store_testing::inbox;
@@ -83,7 +84,7 @@ impl CommandInbox for Adapter {
         &self,
         stream: &StreamKey,
         expected: Option<NonZeroU64>,
-    ) -> Result<AuthorityChange, Self::Error> {
+    ) -> Result<AuthorityChange, InboxError<Self::Error>> {
         // The initial claim always runs before the race starts.
         if expected.is_some() && self.first == First::Commit {
             self.finished.notified().await;
@@ -99,7 +100,7 @@ impl CommandInbox for Adapter {
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> Result<CommandLookup<Self::AllPosition>, Self::Error> {
+    ) -> Result<CommandLookup<Self::AllPosition>, InboxError<Self::Error>> {
         let found = self.store.lookup_command(stream, key).await?;
         Ok(match (self.fault, found) {
             (Fault::ForgetRecord, CommandLookup::Recorded(_)) => CommandLookup::Missing,

@@ -6,6 +6,12 @@
     reason = "native export assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 use std::str::FromStr;
 #[cfg(feature = "import")]
 use std::sync::Arc;
@@ -22,7 +28,7 @@ use mnesis_store::export::{ConsistentExporter, ExportError, ExportSession};
 use mnesis_store::import::{AtomicAppend, PlannedAppend};
 use mnesis_store::{PendingBatch, PendingEnvelope, RawEventStore, StreamKey, pending_envelope};
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgConnectOptions;
 #[cfg(feature = "import")]
 use tokio::sync::Barrier;
 use tokio::task::yield_now;
@@ -33,11 +39,11 @@ fn application() -> String {
 }
 
 async fn fixture() -> Option<(PostgresStore, PgPool)> {
-    let url = std::env::var("DATABASE_URL").ok()?;
+    let url = database::url()?;
     let options = PgConnectOptions::from_str(&url)
         .unwrap()
         .application_name(&application());
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(8)
         .test_before_acquire(false)
         .connect_with(options)
@@ -410,7 +416,7 @@ async fn sessions_use_the_callers_pool_bound_and_acquisition_error_without_extra
         return;
     };
     let name = format!("{}-bounded", application());
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(2)
         .acquire_timeout(Duration::from_millis(100))
         .connect_with(

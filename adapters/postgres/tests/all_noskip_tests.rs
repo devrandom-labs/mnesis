@@ -50,6 +50,12 @@
 #![allow(clippy::missing_panics_doc, reason = "tests")]
 #![allow(clippy::panic, reason = "tests")]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 mod support;
 
 use std::sync::Arc;
@@ -59,7 +65,6 @@ use mnesis::Version;
 use mnesis_postgres::{History, PgAllPos, PostgresError, PostgresStore};
 use mnesis_store::store::RawEventStore;
 use mnesis_store::{PendingBatch, StreamKey, pending_envelope};
-use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::Barrier;
 
@@ -69,8 +74,8 @@ use tokio::sync::Barrier;
 
 /// Connect + truncate. Returns `None` (skip) if `DATABASE_URL` is unset.
 async fn setup() -> Option<(PostgresStore, PgPool)> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let url = database::url()?;
+    let pool = limits::pool_options()
         .max_connections(10)
         .connect(&url)
         .await
@@ -150,7 +155,7 @@ async fn shadowed_ordering(statement: &'static str) {
         .await
         .unwrap();
     sqlx::raw_sql(statement).execute(&pool).await.unwrap();
-    let runtime = PgPoolOptions::new()
+    let runtime = limits::pool_options()
         .max_connections(4)
         .connect_with(
             pool.connect_options()

@@ -147,6 +147,35 @@ never use a table. This `state_expiry` tuning applies to newly created keyspaces
 Existing databases reopen without migration and keep the options persisted when
 their keyspace was created.
 
+`FjallStore::builder(path).state_table_memory(preset)` chooses the two memtable
+sizes for a new database:
+
+| `StateTableMemory` | Rows | Expiry index | For |
+|---|---|---|---|
+| `standard()` (default) | 64 MiB | 4 MiB | General use |
+| `compact()` | 8 MiB | 4 MiB | Few or no table rows, such as a small device |
+| `churn()` | 64 MiB | 16 MiB | A job queue or other constant rewriting and deleting |
+
+Fjall stores these sizes with the keyspace, so opening an existing database with
+another preset succeeds and changes nothing.
+
+Fork 3 of `cargo bench -p mnesis-fjall --bench projection_storage` runs a job
+queue (enqueue, claim, delete, with about 4,096 jobs waiting) under each preset.
+On an Apple M4 Pro with `Durability::Buffered`, one run:
+
+| Payload | Jobs | Preset | `SSTable` files | `SSTable` bytes written | Time |
+|---:|---:|---|---:|---:|---:|
+| 512 B | 131,072 | `standard()` | 33 | 7.25 MiB | 1.4 s |
+| 512 B | 131,072 | `compact()` | 55 | 63.64 MiB | 1.8 s |
+| 512 B | 131,072 | `churn()` | 20 | 7.55 MiB | 1.0 s |
+| 16 B | 524,288 | `standard()` | 92 | 15.13 MiB | 4.6 s |
+| 16 B | 524,288 | `compact()` | 115 | 19.78 MiB | 5.2 s |
+| 16 B | 524,288 | `churn()` | 33 | 13.67 MiB | 3.4 s |
+
+Bytes and files are lower bounds, because the bench polls for files. Do not give
+`compact()` to a busy queue: with 512 B payloads it wrote almost nine times as
+much to flash. `churn()` mainly saves files and compactions, not bytes.
+
 A batch checks its preconditions, writes rows and index entries, and advances the
 store-wide revision in one writer transaction under the selected durability
 policy. The revision lives in `global` and never decreases, so deleting or
@@ -158,6 +187,9 @@ Table IDs permit 1–4,096 bytes and row keys 1–1,024 bytes. A row's key and v
 together may not exceed 16 MiB (`MAX_TABLE_SCAN_BYTES`). `DeleteRange` and rebuild
 clears hold the affected keys in memory until commit, so remove very large tables
 in smaller ranges where atomicity allows.
+
+`commit_table_batches` commits batches for several tables in one writer
+transaction. There is one writer, so `point_lock_keys` is unbounded.
 
 With `projection`, `commit_checkpoint_with_tables` commits a checkpoint and its
 tables in the same transaction. A rebuild clears the listed tables first and

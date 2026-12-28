@@ -5,6 +5,12 @@
     reason = "native deadline assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 #[path = "support/cluster.rs"]
 mod cluster;
 
@@ -17,7 +23,7 @@ use mnesis_postgres::{PostgresError, PostgresStore};
 use mnesis_store::{
     AppendError, PendingBatch, PendingEnvelope, RawEventStore, StreamKey, pending_envelope,
 };
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{Error as SqlxError, PgPool};
 use tokio::task::yield_now;
 use tokio::time::timeout;
@@ -25,15 +31,18 @@ use tokio::time::timeout;
 use cluster::Cluster;
 
 async fn open(settings: &[(&str, &str)]) -> Option<(PostgresStore, PgPool, PgPool)> {
-    let url = std::env::var("DATABASE_URL").ok()?;
+    let url = database::url()?;
     let options = url.parse::<PgConnectOptions>().unwrap();
-    let control = PgPool::connect_with(options.clone()).await.unwrap();
+    let control = limits::pool_options()
+        .connect_with(options.clone())
+        .await
+        .unwrap();
     PostgresStore::migrate(&control).await.unwrap();
     sqlx::query("TRUNCATE mnesis.events RESTART IDENTITY")
         .execute(&control)
         .await
         .unwrap();
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(2)
         .acquire_timeout(Duration::from_millis(200))
         .connect_with(
@@ -118,7 +127,7 @@ async fn exhausted_pool_bounds_reads_and_append_before_any_write() {
     ));
     assert!(matches!(
         append,
-        Ok(Err(AppendError::Store(PostgresError::Sqlx(
+        Ok(Err(AppendError::NotApplied(PostgresError::Sqlx(
             SqlxError::PoolTimedOut
         ))))
     ));
@@ -156,7 +165,7 @@ async fn lock_deadline_rejects_append_then_releases_its_transaction() {
         "lock rejection must not persist events or keys"
     );
     assert!(
-        matches!(&result, Ok(Err(AppendError::Store(error)))
+        matches!(&result, Ok(Err(AppendError::NotApplied(error)))
         if code(error).as_deref() == Some("55P03")),
         "{result:?}"
     );
@@ -193,7 +202,7 @@ async fn exclusion_lock_deadline_rejects_before_creating_an_event_or_key() {
     held.rollback().await.unwrap();
     assert_eq!(inventory(&control, &key).await, before);
     assert!(
-        matches!(&result, Ok(Err(AppendError::Store(error)))
+        matches!(&result, Ok(Err(AppendError::NotApplied(error)))
         if code(error).as_deref() == Some("55P03")),
         "{result:?}"
     );
@@ -245,7 +254,7 @@ async fn statement_deadline_rolls_back_an_already_staged_insert() {
         "statement rejection must roll back events and keys"
     );
     assert!(
-        matches!(&result, Ok(Err(AppendError::Store(error)))
+        matches!(&result, Ok(Err(AppendError::NotApplied(error)))
         if code(error).as_deref() == Some("57014")),
         "{result:?}"
     );
@@ -292,7 +301,7 @@ async fn startup_obeys_the_native_lock_deadline_without_changing_metadata() {
 
 #[tokio::test]
 async fn permanent_server_loss_bounds_operations_and_pool_shutdown() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let cluster = Cluster::initialize();
@@ -306,7 +315,7 @@ async fn permanent_server_loss_bounds_operations_and_pool_shutdown() {
         .username("mnesis")
         .database("postgres")
         .ssl_mode(PgSslMode::Disable);
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(2)
         .acquire_timeout(Duration::from_millis(200))
         .connect_with(options)

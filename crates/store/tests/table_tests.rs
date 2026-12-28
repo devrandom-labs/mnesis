@@ -9,7 +9,7 @@
 )]
 
 use core::error::Error as _;
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::ops::Bound;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -23,12 +23,12 @@ use mnesis_store::checkpoint::{
 use mnesis_store::envelope::pending_envelope;
 use mnesis_store::store::{AllWatermarkStore, Store};
 use mnesis_store::table::{
-    AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, ExpectedEntry, ExpiredCursor,
-    ExpiryTick, KeyCondition, MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS,
-    MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ScanLimit,
-    ScanLimitError, ScopedTableBatch, StateTableStore, TableBatch, TableBatchBuildError,
-    TableBatchBuilder, TableError, TableIdError, TableKey, TableKeyError, TableMutation,
-    TableRange, TableRangeError, TableRejection, validate_table_id,
+    AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, EntryHead, ExpectedEntry,
+    ExpiredCursor, ExpiryTick, KeyCondition, KeyConflict, MAX_TABLE_BATCH_CONDITIONS,
+    MAX_TABLE_BATCH_MUTATIONS, MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, MAX_TABLE_SCAN_BYTES,
+    MAX_TABLE_SCAN_LIMIT, ScanLimit, ScanLimitError, ScopedTableBatch, StateTableStore, TableBatch,
+    TableBatchBuildError, TableBatchBuilder, TableBatchesError, TableError, TableIdError, TableKey,
+    TableKeyError, TableMutation, TableRange, TableRangeError, TableRejection, validate_table_id,
 };
 use mnesis_store::{PendingBatch, StreamKey};
 use proptest::prelude::*;
@@ -431,19 +431,23 @@ fn table_batch_preserves_declaration_order_and_error_chains() {
     );
 
     let rej = TableRejection::Conflict {
-        key: k1,
-        expected: ExpectedEntry::Absent,
-        actual: Some(NonZeroU64::MIN),
+        first: KeyConflict {
+            key: k1,
+            expected: ExpectedEntry::Absent,
+            actual: Some(NonZeroU64::MIN),
+        },
+        rest: Vec::new(),
     };
     let tbl_err: TableError<TableRangeError> = TableError::from(rej);
     assert!(tbl_err.to_string().contains("state table key conflict"));
     let store_err: TableError<TableRangeError> = TableError::Store(TableRangeError);
     assert!(store_err.source().is_some());
 
-    let atomic_tbl: AtomicCheckpointError<TableRangeError> = AtomicCheckpointError::TableRejected {
+    let atomic_tbl: AtomicCheckpointError<TableRangeError> = TableBatchesError::TableRejected {
         table: StreamKey::from_slice(b"orders"),
         rejection: TableRejection::RevisionOverflow,
-    };
+    }
+    .into();
     assert!(atomic_tbl.source().is_some());
     assert!(
         atomic_tbl
@@ -452,7 +456,7 @@ fn table_batch_preserves_declaration_order_and_error_chains() {
     );
 
     let atomic_store: AtomicCheckpointError<TableRangeError> =
-        AtomicCheckpointError::Store(TableRangeError);
+        TableBatchesError::Store(TableRangeError).into();
     assert!(atomic_store.source().is_some());
     let atomic_ckpt: AtomicCheckpointError<TableRangeError> =
         AtomicCheckpointError::from(CheckpointRejection::RevisionOverflow);
@@ -461,6 +465,53 @@ fn table_batch_preserves_declaration_order_and_error_chains() {
             .to_string()
             .contains("checkpoint revision overflow")
     );
+}
+
+#[test]
+fn precondition_holds_exactly_for_its_row_states() {
+    let key = TableKey::try_from_slice(b"k").unwrap();
+    let head = |revision, expires_at: Option<u64>| {
+        Some(EntryHead {
+            revision: NonZeroU64::new(revision).unwrap(),
+            expires_at: expires_at.map(ExpiryTick::from_raw),
+        })
+    };
+    let states = [None, head(1, None), head(2, Some(10))];
+    let claim = |tick| ExpectedEntry::AbsentOrExpired(ExpiryTick::from_raw(tick));
+    let cases = [
+        (ExpectedEntry::Absent, [true, false, false]),
+        (ExpectedEntry::Present, [false, true, true]),
+        (
+            ExpectedEntry::Revision(NonZeroU64::MIN),
+            [false, true, false],
+        ),
+        (claim(0), [true, false, false]),
+        (claim(9), [true, false, false]),
+        (claim(10), [true, false, true]),
+        (claim(u64::MAX), [true, false, true]),
+    ];
+    for (expected, holds) in cases {
+        let condition = KeyCondition {
+            key: key.clone(),
+            expected,
+        };
+        for (actual, held) in states.into_iter().zip(holds) {
+            let outcome = if held {
+                Ok(())
+            } else {
+                Err(KeyConflict {
+                    key: key.clone(),
+                    expected,
+                    actual: actual.map(|row| row.revision),
+                })
+            };
+            assert_eq!(
+                condition.check(actual),
+                outcome,
+                "{expected:?} on {actual:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -550,7 +601,30 @@ where
     assert_eq!(expired.entries.len(), 1);
     assert_eq!(expired.entries[0].key, key);
 
+    verify_batches_delegation(handle).await;
     verify_atomic_and_watermark_delegation(handle).await;
+}
+
+async fn verify_batches_delegation<H: StateTableStore>(handle: &H) {
+    // The default would answer `None`, so this also proves the call is forwarded.
+    assert_eq!(handle.point_lock_keys(), Some(NonZeroUsize::MAX));
+    let tables = [b"batches-one", b"batches-two"].map(|name| StreamKey::from_slice(name));
+    let key = TableKey::try_from_slice(b"row").unwrap();
+    let mut put = TableBatch::builder();
+    put.put(key.clone(), Bytes::from_static(b"v"), None);
+    let batch = put.build().unwrap();
+    let committed = handle
+        .commit_table_batches(&tables.each_ref().map(|table| ScopedTableBatch {
+            table,
+            batch: &batch,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(committed.len(), 2);
+    for (table, result) in tables.iter().zip(committed) {
+        let row = handle.get_entry(table, &key).await.unwrap().unwrap();
+        assert_eq!(result.last_revision, Some(row.revision));
+    }
 }
 
 async fn verify_atomic_and_watermark_delegation<H>(handle: &H)

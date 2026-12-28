@@ -31,6 +31,14 @@
 //! trees). The alternative is one partition with `s:`/`p:` key prefixes. This
 //! measures the on-disk delta and reports the fixed per-partition cost (each
 //! partition carries its own active memtable up to `max_memtable_size`).
+//!
+//! ## Fork 3 — state-table memory presets
+//!
+//! Drives a job queue through the real store under each `StateTableMemory`
+//! preset. The metric is the SSTable bytes written, which is what flash wears
+//! by. A smaller memtable flushes more rows that are about to be replaced.
+//! Files are found by polling, so a file that a compaction creates and removes
+//! between two polls is missed: read the byte counts as lower bounds.
 
 #![allow(clippy::unwrap_used, reason = "bench code")]
 #![allow(clippy::expect_used, reason = "bench code")]
@@ -55,12 +63,19 @@
     reason = "bench-local consts sit next to their use site"
 )]
 
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use bytes::Bytes;
 use fjall::config::{
     BlockSizePolicy, BloomConstructionPolicy, CompressionPolicy, FilterPolicy, FilterPolicyEntry,
 };
 use fjall::{CompressionType, KeyspaceCreateOptions, SingleWriterTxDatabase};
+use mnesis_fjall::{Durability, FjallStore, StateTableMemory};
+use mnesis_store::StreamKey;
+use mnesis_store::table::{ExpiryTick, StateTableStore, TableBatch, TableKey};
 use tempfile::TempDir;
 
 /// Small memtable so writing a few MB rotates several times and the bulk of the
@@ -323,6 +338,109 @@ fn fork2_partition_vs_prefix() {
     );
 }
 
+/// `SSTable` sizes by keyspace directory and file name.
+type Files = BTreeMap<PathBuf, BTreeMap<PathBuf, u64>>;
+
+fn note_tables(keyspaces: &Path, seen: &mut Files) {
+    for keyspace in fs::read_dir(keyspaces).unwrap().flatten() {
+        let Ok(tables) = fs::read_dir(keyspace.path().join("tables")) else {
+            continue;
+        };
+        for table in tables.flatten() {
+            // A compaction can remove the file between the two calls.
+            let Ok(metadata) = table.metadata() else {
+                continue;
+            };
+            let size = seen
+                .entry(keyspace.path())
+                .or_default()
+                .entry(table.path())
+                .or_default();
+            *size = metadata.len().max(*size);
+        }
+    }
+}
+
+fn job(ordinal: u64) -> TableKey {
+    TableKey::try_from_slice(&ordinal.to_be_bytes()).unwrap()
+}
+
+/// Enqueue, claim (moves the expiry) and delete `jobs` jobs, 32 per batch.
+async fn queue_workload(memory: StateTableMemory, jobs: u64, payload: usize) -> (Files, u128) {
+    const BATCH: u64 = 32;
+    const BACKLOG: u64 = 4_096;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("db");
+    let store = FjallStore::builder(&path)
+        .state_table_memory(memory)
+        .durability(Durability::Buffered)
+        .open()
+        .unwrap();
+    let table = StreamKey::from_bytes("queue");
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut files = Files::new();
+    let start = Instant::now();
+    for first in (0..jobs / BATCH).map(|batch| batch * BATCH) {
+        let mut enqueue = TableBatch::builder();
+        for ordinal in first..first + BATCH {
+            let value = Bytes::from(random(payload, &mut seed));
+            enqueue.put(job(ordinal), value, Some(ExpiryTick::from_raw(ordinal)));
+        }
+        store
+            .commit_table_batch(&table, &enqueue.build().unwrap())
+            .await
+            .unwrap();
+        if let Some(oldest) = first.checked_sub(BACKLOG) {
+            let mut claim = TableBatch::builder();
+            let mut finish = TableBatch::builder();
+            for ordinal in oldest..oldest + BATCH {
+                let value = Bytes::from(random(payload, &mut seed));
+                claim.put(job(ordinal), value, Some(ExpiryTick::from_raw(first)));
+                finish.delete(job(ordinal));
+            }
+            for batch in [claim, finish] {
+                store
+                    .commit_table_batch(&table, &batch.build().unwrap())
+                    .await
+                    .unwrap();
+            }
+        }
+        if first % (BATCH * 16) == 0 {
+            note_tables(&path.join("keyspaces"), &mut files);
+        }
+    }
+    let elapsed = start.elapsed().as_millis();
+    note_tables(&path.join("keyspaces"), &mut files);
+    store.close().await.unwrap();
+    (files, elapsed)
+}
+
+fn fork3_state_table_memory() {
+    println!("\n## Fork 3 — state-table memory presets under a job queue\n");
+    println!("| payload | jobs | preset | SSTables | written | largest keyspace | rest | time |");
+    println!("|--------:|-----:|:-------|---------:|--------:|-----------------:|-----:|-----:|");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (payload, jobs) in [(512, 131_072), (16, 524_288)] {
+        for (name, memory) in [
+            ("standard", StateTableMemory::standard()),
+            ("compact", StateTableMemory::compact()),
+            ("churn", StateTableMemory::churn()),
+        ] {
+            let (seen, elapsed) = runtime.block_on(queue_workload(memory, jobs, payload));
+            let files: usize = seen.values().map(BTreeMap::len).sum();
+            let sizes: Vec<u64> = seen.values().map(|sizes| sizes.values().sum()).collect();
+            let written: u64 = sizes.iter().sum();
+            let largest = sizes.iter().copied().max().unwrap_or_default();
+            println!(
+                "| {payload} B | {jobs} | {name} | {files} | {} | {} | {} | {elapsed} ms |",
+                mib(written),
+                mib(largest),
+                mib(written - largest),
+            );
+        }
+    }
+}
+
 fn mib(bytes: u64) -> String {
     format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
@@ -335,6 +453,7 @@ fn main() {
     );
     fork1_partition_config();
     fork2_partition_vs_prefix();
+    fork3_state_table_memory();
 }
 
 const fn fjall_version() -> &'static str {

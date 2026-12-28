@@ -9,6 +9,12 @@
 )]
 #![allow(clippy::missing_panics_doc, reason = "test assertions")]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 mod support;
 
 #[cfg(feature = "projection")]
@@ -36,6 +42,8 @@ use bytes::Bytes;
 use mnesis::Version;
 #[cfg(feature = "projection")]
 use mnesis_postgres::PgAllPos;
+#[cfg(feature = "import")]
+use mnesis_postgres::PostgresSessionLimits;
 use mnesis_postgres::{PostgresError, PostgresStore};
 #[cfg(any(feature = "snapshot", feature = "projection"))]
 use mnesis_store::JsonCodec;
@@ -46,8 +54,8 @@ use mnesis_store::checkpoint::{
 use mnesis_store::envelope::{PendingBatch, PendingEnvelope, pending_envelope};
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome,
-    CommandReceipt, CommandWrite, PolicyChange, PolicyInbox, PolicyRevision, PolicyValue,
-    Recording,
+    CommandReceipt, CommandWrite, InboxError, PolicyChange, PolicyInbox, PolicyRevision,
+    PolicyValue, Recording,
 };
 #[cfg(feature = "projection")]
 use mnesis_store::state::AfterEventTypes;
@@ -55,11 +63,16 @@ use mnesis_store::state::AfterEventTypes;
 use mnesis_store::state::{CodecSnapshotStore, CodecSnapshotStoreError};
 #[cfg(feature = "snapshot")]
 use mnesis_store::state::{Hydrated, SnapshotStore};
+use mnesis_store::table::{
+    ScopedTableBatch, StateTableStore, TableBatch, TableBatchesError, TableError, TableKey,
+};
 use mnesis_store::{AppendError, Payload, RawEventStore, SchemaVersion, StreamKey};
 #[cfg(feature = "projection")]
 use mnesis_store::{Projection, ProjectionError, ProjectionStateError};
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+#[cfg(feature = "import")]
+use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -251,7 +264,7 @@ async fn runtime_schema_validation_keeps_one_read_only_database_view() {
         return;
     };
     let name = format!("mnesis-validation-{}", std::process::id());
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(2)
         .connect_with(proxy.options.clone().application_name(&name))
         .await
@@ -283,7 +296,7 @@ async fn cancelling_runtime_open_releases_its_view_and_preserves_the_callers_poo
         return;
     };
     let name = format!("mnesis-validation-cancel-{}", std::process::id());
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(2)
         .connect_with(proxy.options.clone().application_name(&name))
         .await
@@ -731,11 +744,11 @@ async fn forward_commands(
 }
 
 async fn fixture() -> Option<(Proxy, PostgresStore, PgPool)> {
-    let url = std::env::var("DATABASE_URL").ok()?;
+    let url = database::url()?;
     let options = PgConnectOptions::from_str(&url)
         .unwrap()
         .application_name(&format!("mnesis-outcomes-{}", std::process::id()));
-    let control = PgPoolOptions::new()
+    let control = limits::pool_options()
         .max_connections(4)
         .connect_with(options.clone())
         .await
@@ -750,7 +763,7 @@ async fn fixture() -> Option<(Proxy, PostgresStore, PgPool)> {
         .unwrap();
     drop(setup);
     let proxy = Proxy::start(&options);
-    let backing = PgPoolOptions::new()
+    let backing = limits::pool_options()
         .max_connections(4)
         .connect_with(proxy.options.clone())
         .await
@@ -810,7 +823,7 @@ async fn loss_before_begin_response_cannot_commit_events() {
     proxy.observed(Observation::Begun).await;
     assert!(matches!(
         result,
-        Err(AppendError::Store(PostgresError::Sqlx(sqlx::Error::Io(ref cause)))) if cause.kind() == io::ErrorKind::UnexpectedEof
+        Err(AppendError::NotApplied(PostgresError::Sqlx(sqlx::Error::Io(ref cause)))) if cause.kind() == io::ErrorKind::UnexpectedEof
     ));
     assert_eq!(count(&control).await, 0);
 }
@@ -831,7 +844,7 @@ async fn loss_during_inserts_rolls_back_the_uncommitted_prefix() {
     proxy.observed(Observation::Inserted).await;
     assert!(matches!(
         result,
-        Err(AppendError::Store(PostgresError::Sqlx(sqlx::Error::Io(ref cause)))) if cause.kind() == io::ErrorKind::UnexpectedEof
+        Err(AppendError::NotApplied(PostgresError::Sqlx(sqlx::Error::Io(ref cause)))) if cause.kind() == io::ErrorKind::UnexpectedEof
     ));
     assert_eq!(count(&control).await, 0);
 }
@@ -865,6 +878,54 @@ async fn lost_commit_acknowledgement_still_leaves_the_whole_batch_durable() {
         result,
         Err(AppendError::Store(PostgresError::CommitUnknown(sqlx::Error::Io(ref cause)))) if cause.kind() == io::ErrorKind::UnexpectedEof
     ));
+}
+
+#[tokio::test]
+async fn commit_unknown_is_store() {
+    let Some((mut proxy, store, control)) = fixture().await else {
+        return;
+    };
+    let table = StreamKey::from_bytes("commit-unknown");
+    let mut row = TableBatch::builder();
+    row.put(
+        TableKey::try_from_slice(b"row").unwrap(),
+        Bytes::from_static(b"v"),
+        None,
+    );
+    let batch = row.build().unwrap();
+    proxy.fault.send_replace(Fault::DropCommit);
+    let single = store.commit_table_batch(&table, &batch).await;
+    proxy.observed(Observation::Committed).await;
+    let several = store
+        .commit_table_batches(&[ScopedTableBatch {
+            table: &table,
+            batch: &batch,
+        }])
+        .await;
+    assert!(
+        matches!(
+            single,
+            Err(TableError::Store(PostgresError::CommitUnknown(_)))
+        ),
+        "{single:?}"
+    );
+    assert!(
+        matches!(
+            several,
+            Err(TableBatchesError::Store(PostgresError::CommitUnknown(_)))
+        ),
+        "{several:?}"
+    );
+    // Both writes landed, so reporting `NotApplied` would have been a lie.
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM mnesis.state_entries")
+        .fetch_one(&control)
+        .await
+        .unwrap();
+    let assigned: i64 = sqlx::query_scalar("SELECT last_value FROM mnesis.state_revision_seq")
+        .fetch_one(&control)
+        .await
+        .unwrap();
+    assert_eq!(revision, assigned);
 }
 
 #[tokio::test]
@@ -964,7 +1025,7 @@ async fn lost_policy_commit_ack_is_reconciled_by_the_current_pair() {
         .await;
     proxy.observed(Observation::Committed).await;
     assert!(
-        matches!(result, Err(PostgresError::CommitUnknown(sqlx::Error::Io(ref cause)))
+        matches!(result, Err(InboxError::Store(PostgresError::CommitUnknown(sqlx::Error::Io(ref cause))))
         if cause.kind() == io::ErrorKind::UnexpectedEof)
     );
     drop(store);
@@ -1088,9 +1149,13 @@ async fn deferred_rejections_before_commit_preserve_the_code_and_known_outcome()
         .await
         .unwrap();
         assert_eq!(persisted, 0);
-        let source = match result {
-            Err(AppendError::Store(PostgresError::Sqlx(source))) => source,
-            other => panic!("incorrect pre-COMMIT outcome for {code}: {other:?}"),
+        let source = match (code, result) {
+            ("23514" | "40003", Err(AppendError::Store(PostgresError::Sqlx(source))))
+            | (
+                "40001" | "40P01" | "55P03",
+                Err(AppendError::NotApplied(PostgresError::Sqlx(source))),
+            ) => source,
+            (_, other) => panic!("incorrect pre-COMMIT outcome for {code}: {other:?}"),
         };
         assert!(
             matches!(source, sqlx::Error::Database(error) if error.code().as_deref() == Some(code))
@@ -1117,7 +1182,8 @@ async fn server_errors_after_sending_commit_preserve_the_code_and_outcome() {
         assert_eq!(count(&control).await, 0);
         let source = match (code, result) {
             ("40003" | "55P03", Err(AppendError::Store(PostgresError::CommitUnknown(source))))
-            | ("23514" | "40001" | "40P01", Err(AppendError::Store(PostgresError::Sqlx(source)))) => {
+            | ("23514", Err(AppendError::Store(PostgresError::Sqlx(source))))
+            | ("40001" | "40P01", Err(AppendError::NotApplied(PostgresError::Sqlx(source)))) => {
                 source
             }
             (_, other) => panic!("incorrect COMMIT boundary outcome for {code}: {other:?}"),
@@ -1184,7 +1250,7 @@ impl mnesis::Handle<Increment> for mnesis_test_domains::Counter {
 
 #[tokio::test]
 async fn uncertain_commit_survives_repository_execution_and_requires_reload() {
-    use mnesis_store::{CommandRepository, ExecuteError, Repository, Store, StoreError};
+    use mnesis_store::{CommandRepository, ExecuteError, Repository, RepositoryError, Store};
     use mnesis_test_domains::{Counter, TestId};
     let Some((mut proxy, raw, control)) = fixture().await else {
         return;
@@ -1203,7 +1269,7 @@ async fn uncertain_commit_survives_repository_execution_and_requires_reload() {
         "wrapping must not make uncertainty retryable"
     );
     assert!(matches!(error,
-        ExecuteError::Store(StoreError::Adapter(PostgresError::CommitUnknown(sqlx::Error::Io(cause))))
+        ExecuteError::Store(RepositoryError::Adapter(PostgresError::CommitUnknown(sqlx::Error::Io(cause))))
         if cause.kind() == io::ErrorKind::UnexpectedEof));
     assert_eq!(count(&control).await, 1);
     assert_eq!(root.version(), None);
@@ -1219,7 +1285,7 @@ async fn closed_data_pool_fails_before_begin_with_no_committed_rows() {
     let Some((_proxy, _fixture, control)) = fixture().await else {
         return;
     };
-    let backing = PgPoolOptions::new()
+    let backing = limits::pool_options()
         .max_connections(4)
         .connect_with(control.connect_options().as_ref().clone())
         .await
@@ -1236,7 +1302,7 @@ async fn closed_data_pool_fails_before_begin_with_no_committed_rows() {
         .await;
     assert!(matches!(
         result,
-        Err(AppendError::Store(PostgresError::Sqlx(
+        Err(AppendError::NotApplied(PostgresError::Sqlx(
             sqlx::Error::PoolClosed
         )))
     ));
@@ -1561,7 +1627,7 @@ async fn every_head_is_read_before_an_atomic_writer_can_obtain_its_transaction_i
     drop(old_proxy);
     let controller = PostgresStore::from_pool(control.clone()).await.unwrap();
     let mut proxy = Proxy::start_with(&control.connect_options(), Fault::HoldSecondHead);
-    let backing = PgPoolOptions::new()
+    let backing = limits::pool_options()
         .max_connections(4)
         .connect_with(proxy.options.clone())
         .await
@@ -1725,6 +1791,9 @@ async fn restricted_writer(control: &PgPool) -> (PostgresStore, PgPool) {
         .max_connections(4)
         .after_connect(|connection, _| {
             Box::pin(async move {
+                PostgresSessionLimits::standard()
+                    .apply(&mut *connection)
+                    .await?;
                 sqlx::query("SET ROLE mnesis_atomic_writer")
                     .execute(connection)
                     .await?;
@@ -1863,6 +1932,9 @@ async fn real_serialization_failure_preserves_definite_rejection_and_no_owned_ev
         .max_connections(4)
         .after_connect(|connection, _| {
             Box::pin(async move {
+                PostgresSessionLimits::standard()
+                    .apply(&mut *connection)
+                    .await?;
                 sqlx::query("SET default_transaction_isolation = 'serializable'")
                     .execute(connection)
                     .await?;
@@ -1918,7 +1990,7 @@ async fn real_serialization_failure_preserves_definite_rejection_and_no_owned_ev
         .unwrap();
     pool.close().await;
     assert!(
-        matches!(result, Err(AppendError::Store(PostgresError::Sqlx(ref source))) if source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("40001")),
+        matches!(result, Err(AppendError::NotApplied(PostgresError::Sqlx(ref source))) if source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("40001")),
         "actual serialization outcome: {result:?}"
     );
     let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as("SELECT stream_id, payload FROM mnesis.events")
@@ -1943,7 +2015,10 @@ async fn real_deadlock_aborts_the_atomic_writer_without_optimistic_reclassificat
         .max_connections(4)
         .after_connect(|connection, _| {
             Box::pin(async move {
-                sqlx::query("SET deadlock_timeout = '3s'")
+                PostgresSessionLimits::standard()
+                    .apply(&mut *connection)
+                    .await?;
+                sqlx::query("SET deadlock_timeout = '200ms'")
                     .execute(connection)
                     .await?;
                 Ok(())

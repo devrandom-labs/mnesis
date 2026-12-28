@@ -19,7 +19,7 @@ use futures::TryStreamExt;
 
 use crate::codec::{Decode, Encode};
 use crate::envelope::{EnvelopeError, PendingBatch, PersistedEnvelope, pending_envelope};
-use crate::error::{AppendError, LoadWithError, StoreError};
+use crate::error::{AppendError, LoadWithError, RepositoryError};
 use crate::metadata::MetadataProvider;
 use crate::store::{AllPosition, RawEventStore, Store};
 use crate::stream_id::StreamKey;
@@ -79,8 +79,8 @@ use crate::value::{Payload, SchemaVersion};
 /// - [`Decode`] errors (deserialization failures on read)
 /// - [`KernelError`](mnesis::KernelError) (version mismatch during replay)
 ///
-/// [`StoreError`] can represent all four via its
-/// `Adapter`, `Encode`, `Decode`, and `Kernel` variants. Use `StoreError`
+/// [`RepositoryError`] can represent all four via its
+/// `Adapter`, `Encode`, `Decode`, and `Kernel` variants. Use `RepositoryError`
 /// as `Self::Error` or define a custom error with `From` impls.
 pub trait Repository<A: Aggregate>: Send + Sync {
     /// The error type for repository operations.
@@ -268,8 +268,11 @@ where
     S::Stream: Send,
     M: Send + Sync + 'static,
 {
-    type Error =
-        StoreError<S::Error, <C as Encode<EventOf<A>>>::Error, <C as Decode<EventOf<A>>>::Error>;
+    type Error = RepositoryError<
+        S::Error,
+        <C as Encode<EventOf<A>>>::Error,
+        <C as Decode<EventOf<A>>>::Error,
+    >;
 
     #[cfg_attr(
         feature = "tracing",
@@ -301,10 +304,10 @@ where
             .raw()
             .read_stream(&StreamKey::from_slice(root.id().as_ref()), from)
             .await
-            .map_err(StoreError::Adapter)?;
+            .map_err(RepositoryError::Adapter)?;
 
         let loaded = raw_stream
-            .map_err(StoreError::Adapter)
+            .map_err(RepositoryError::Adapter)
             .try_fold(root, move |mut r, env| {
                 let codec = Arc::<C>::clone(&codec);
                 async move {
@@ -315,7 +318,7 @@ where
                     // and is consumed in-place by `replay` so it never
                     // escapes (avoids the GAT `'static` implication).
                     let out = <C as Decode<EventOf<A>>>::decode(&codec, &env)
-                        .map_err(StoreError::Decode)?;
+                        .map_err(RepositoryError::Decode)?;
                     r.replay(version, out.borrow())?;
                     Ok(r)
                 }
@@ -336,8 +339,11 @@ where
     S::Stream: Send,
     M: MetadataProvider<EventOf<A>>,
 {
-    type Error =
-        StoreError<S::Error, <C as Encode<EventOf<A>>>::Error, <C as Decode<EventOf<A>>>::Error>;
+    type Error = RepositoryError<
+        S::Error,
+        <C as Encode<EventOf<A>>>::Error,
+        <C as Decode<EventOf<A>>>::Error,
+    >;
 
     type Position = S::AllPosition;
 
@@ -439,12 +445,12 @@ impl<S, C, A, M> EventStore<S, C, A, M> {
             .raw()
             .read_stream(&StreamKey::from_slice(root.id().as_ref()), Version::INITIAL)
             .await
-            .map_err(|e| LoadWithError::Store(StoreError::Adapter(e)))?;
+            .map_err(|e| LoadWithError::Store(RepositoryError::Adapter(e)))?;
 
         let verify_original = Arc::new(verify_original);
         let upcast = Arc::new(upcast);
         let loaded = raw_stream
-            .map_err(|e| LoadWithError::Store(StoreError::Adapter(e)))
+            .map_err(|e| LoadWithError::Store(RepositoryError::Adapter(e)))
             .try_fold(root, move |mut r, env| {
                 let codec = Arc::<C>::clone(&codec);
                 let upcast = Arc::<F>::clone(&upcast);
@@ -464,11 +470,11 @@ impl<S, C, A, M> EventStore<S, C, A, M> {
                             transformed.schema_version(),
                             transformed.payload(),
                         )
-                        .map_err(|e| LoadWithError::Store(StoreError::EnvelopeSynthesis(e)))?;
+                        .map_err(|e| LoadWithError::Store(RepositoryError::EnvelopeSynthesis(e)))?;
                     let out = <C as Decode<EventOf<A>>>::decode(&codec, &upcast_env)
-                        .map_err(|e| LoadWithError::Store(StoreError::Decode(e)))?;
+                        .map_err(|e| LoadWithError::Store(RepositoryError::Decode(e)))?;
                     r.replay(version, out.borrow())
-                        .map_err(|e| LoadWithError::Store(StoreError::Kernel(e)))?;
+                        .map_err(|e| LoadWithError::Store(RepositoryError::Kernel(e)))?;
                     Ok(r)
                 }
             })
@@ -502,7 +508,11 @@ impl<S, C, A, M> EventStore<S, C, A, M> {
         current_version: F,
     ) -> Result<
         S::AllPosition,
-        StoreError<S::Error, <C as Encode<EventOf<A>>>::Error, <C as Decode<EventOf<A>>>::Error>,
+        RepositoryError<
+            S::Error,
+            <C as Encode<EventOf<A>>>::Error,
+            <C as Decode<EventOf<A>>>::Error,
+        >,
     >
     where
         A: Aggregate,
@@ -522,7 +532,7 @@ impl<S, C, A, M> EventStore<S, C, A, M> {
 // serves owning and borrowing codecs alike.
 #[allow(
     clippy::type_complexity,
-    reason = "the three-source StoreError return is intrinsic to the contract; an alias would hide \
+    reason = "the three-source RepositoryError return is intrinsic to the contract; an alias would hide \
               which domains the save path can fail from"
 )]
 #[cfg_attr(
@@ -547,7 +557,7 @@ async fn save_events<A, S, C, F, M, const N: usize>(
     current_version: F,
 ) -> Result<
     S::AllPosition,
-    StoreError<S::Error, <C as Encode<EventOf<A>>>::Error, <C as Decode<EventOf<A>>>::Error>,
+    RepositoryError<S::Error, <C as Encode<EventOf<A>>>::Error, <C as Decode<EventOf<A>>>::Error>,
 >
 where
     A: Aggregate,
@@ -560,13 +570,13 @@ where
     aggregate
         .commit_version(events)
         .map_err(|error| match error {
-            mnesis::KernelError::VersionOverflow => StoreError::VersionOverflow,
-            cause => StoreError::Kernel(cause),
+            mnesis::KernelError::VersionOverflow => RepositoryError::VersionOverflow,
+            cause => RepositoryError::Kernel(cause),
         })?;
     let expected_version = aggregate.version();
 
     let mut next_version =
-        first_persisted_version(expected_version).ok_or(StoreError::VersionOverflow)?;
+        first_persisted_version(expected_version).ok_or(RepositoryError::VersionOverflow)?;
 
     // Encode head and tail separately so the non-emptiness `Events` guarantees
     // survives into `PendingBatch` — `from_parts` needs no runtime check and no
@@ -577,10 +587,10 @@ where
     let (head, tail) = {
         let encode_at = |event: &EventOf<A>, version: Version| {
             let payload_bytes = <C as Encode<EventOf<A>>>::encode(&facade.codec, event)
-                .map_err(StoreError::Encode)?;
+                .map_err(RepositoryError::Encode)?;
             let payload = Payload::from_bytes(payload_bytes)
                 .map_err(EnvelopeError::from)
-                .map_err(StoreError::from)?;
+                .map_err(RepositoryError::from)?;
             let schema_version = current_version(event.name()).unwrap_or(SchemaVersion::INITIAL);
 
             let metadata = facade.meta.metadata(version, event, &payload);
@@ -593,13 +603,15 @@ where
                 Some(m) => builder.metadata(m.into_bytes()).build(),
                 None => builder.build(),
             }
-            .map_err(StoreError::from)
+            .map_err(RepositoryError::from)
         };
 
         let head = encode_at(events.first(), next_version)?;
         let mut tail = Vec::with_capacity(events.rest().len());
         for event in events.rest() {
-            next_version = next_version.next().ok_or(StoreError::VersionOverflow)?;
+            next_version = next_version
+                .next()
+                .ok_or(RepositoryError::VersionOverflow)?;
             tail.push(encode_at(event, next_version)?);
         }
         (head, tail)
@@ -619,12 +631,13 @@ where
                 stream_id,
                 expected,
                 actual,
-            } => StoreError::Conflict {
+            } => RepositoryError::Conflict {
                 stream_id,
                 expected,
                 actual,
             },
-            AppendError::Store(e) => StoreError::Adapter(e),
+            // Either way the adapter's error keeps its own provenance.
+            AppendError::NotApplied(e) | AppendError::Store(e) => RepositoryError::Adapter(e),
         })?;
 
     #[cfg(feature = "tracing")]

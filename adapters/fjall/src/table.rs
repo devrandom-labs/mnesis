@@ -10,24 +10,22 @@ use crate::checkpoint::{Position, prepare};
 use crate::partition::TableScope;
 use crate::store::Storage;
 use core::num::NonZeroU64;
-use fjall::{Readable, SingleWriterWriteTx};
+use fjall::SingleWriterWriteTx;
 #[cfg(feature = "projection")]
 use mnesis::Id;
-#[cfg(feature = "projection")]
 use mnesis_store::StreamKey;
 #[cfg(feature = "projection")]
 use mnesis_store::checkpoint::{CheckpointMode, CheckpointRejection, CheckpointWrite};
 #[cfg(feature = "projection")]
-use mnesis_store::table::{AtomicCheckpointError, ScopedTableBatch, validate_table_id};
+use mnesis_store::table::{AtomicCheckpointError, ScopedTableBatch};
 use mnesis_store::table::{
-    CommittedBatch, ExpectedEntry, ExpiredCursor, ExpiredPage, ExpiryTick, KeyCondition,
-    MAX_TABLE_SCAN_BYTES, ScanLimit, TableBatch, TableEntry, TableError, TableKey, TableMutation,
-    TablePage, TableRange, TableRejection,
+    CommittedBatch, ExpiredCursor, ExpiredPage, ExpiryTick, MAX_TABLE_SCAN_BYTES, ScanLimit,
+    TableBatch, TableBatchesError, TableEntry, TableError, TableKey, TableMutation, TablePage,
+    TableRange, TableRejection, check_all, validate_table_id,
 };
-#[cfg(feature = "projection")]
 use std::collections::HashSet;
 
-/// Why a batch could not be staged. Single-table and projection commits report
+/// Why a batch could not be staged. Single-table and multi-table commits report
 /// the same two causes through different public errors.
 #[derive(Debug, thiserror::Error)]
 pub enum StageError {
@@ -40,7 +38,7 @@ pub enum StageError {
 impl From<StageError> for TableError<FjallError> {
     fn from(error: StageError) -> Self {
         match error {
-            StageError::Store(source) => Self::Store(source),
+            StageError::Store(source) => Self::from_store(source),
             StageError::Rejected(rejection) => Self::Rejected(rejection),
         }
     }
@@ -49,11 +47,12 @@ impl From<StageError> for TableError<FjallError> {
 #[cfg(feature = "projection")]
 type AtomicError = AtomicCheckpointError<FjallError>;
 
-#[cfg(feature = "projection")]
-fn scoped(table: &StreamKey, error: StageError) -> AtomicError {
+type BatchesError = TableBatchesError<FjallError>;
+
+fn scoped(table: &StreamKey, error: StageError) -> BatchesError {
     match error {
-        StageError::Store(source) => AtomicCheckpointError::Store(source),
-        StageError::Rejected(rejection) => AtomicCheckpointError::TableRejected {
+        StageError::Store(source) => TableBatchesError::from_store(source),
+        StageError::Rejected(rejection) => TableBatchesError::TableRejected {
             table: table.clone(),
             rejection,
         },
@@ -164,30 +163,33 @@ impl Storage {
             .map_err(|error| FjallError::Io(error).into())
     }
 
-    fn check_condition(
+    /// Commit every batch in one transaction. The list must have passed
+    /// [`validate_distinct`], so each batch sees its table as it was before.
+    pub(crate) fn commit_table_batches(
         &self,
-        tx: &impl Readable,
-        scope: &TableScope,
-        condition: &KeyCondition,
-    ) -> Result<(), StageError> {
-        let actual = self
-            .partitions
-            .table_row(tx, scope, &condition.key)?
-            .map(|entry| entry.revision);
-        let holds = match condition.expected {
-            ExpectedEntry::Absent => actual.is_none(),
-            ExpectedEntry::Revision(revision) => actual == Some(revision),
-            ExpectedEntry::Present => actual.is_some(),
-        };
-        if holds {
-            return Ok(());
-        }
-        Err(TableRejection::Conflict {
-            key: condition.key.clone(),
-            expected: condition.expected,
-            actual,
-        }
-        .into())
+        tables: &[(StreamKey, TableBatch)],
+    ) -> Result<Vec<CommittedBatch>, BatchesError> {
+        let mut tx = self.write_tx();
+        let committed = self.stage_batches(&mut tx, tables)?;
+        tx.commit()
+            .map(|()| committed)
+            .map_err(|error| TableBatchesError::from_store(FjallError::Io(error)))
+    }
+
+    fn stage_batches(
+        &self,
+        tx: &mut SingleWriterWriteTx<'_>,
+        tables: &[(StreamKey, TableBatch)],
+    ) -> Result<Vec<CommittedBatch>, BatchesError> {
+        tables
+            .iter()
+            .map(|(table, batch)| {
+                TableScope::new(table)
+                    .map_err(StageError::from)
+                    .and_then(|scope| self.stage_batch(tx, &scope, batch))
+                    .map_err(|error| scoped(table, error))
+            })
+            .collect()
     }
 
     /// Check a batch against the table as staged so far, then stage it.
@@ -197,9 +199,10 @@ impl Storage {
         scope: &TableScope,
         batch: &TableBatch,
     ) -> Result<CommittedBatch, StageError> {
-        for condition in batch.conditions() {
-            self.check_condition(tx, scope, condition)?;
-        }
+        check_all(batch.conditions(), |key| {
+            let row = self.partitions.table_row(tx, scope, key)?;
+            Ok::<_, StageError>(row.as_ref().map(TableEntry::head))
+        })?;
         batch.mutations().iter().try_for_each(check_size)?;
 
         let mut revision = self.partitions.state_revision(tx)?;
@@ -259,13 +262,14 @@ pub fn validate_tables(
         return Err(CheckpointRejection::InvalidRebuild.into());
     }
     validate_distinct(tables_to_clear.iter().copied())?;
-    validate_distinct(tables.iter().map(|batch| batch.table))
+    validate_distinct(tables.iter().map(|batch| batch.table))?;
+    Ok(())
 }
 
-#[cfg(feature = "projection")]
-fn validate_distinct<'a>(
+/// Reject a malformed id and a table named twice.
+pub fn validate_distinct<'a>(
     mut tables: impl Iterator<Item = &'a StreamKey>,
-) -> Result<(), AtomicError> {
+) -> Result<(), BatchesError> {
     let mut seen = HashSet::new();
     tables.try_for_each(|table| {
         validate_table_id(table)
@@ -274,7 +278,7 @@ fn validate_distinct<'a>(
         if seen.insert(table) {
             return Ok(());
         }
-        Err(AtomicCheckpointError::DuplicateTable {
+        Err(TableBatchesError::DuplicateTable {
             table: table.clone(),
         })
     })
@@ -291,26 +295,21 @@ impl Storage {
         tables_to_clear: &[StreamKey],
         tables: &[(StreamKey, TableBatch)],
     ) -> Result<NonZeroU64, AtomicError> {
-        let record = prepare(id, write).map_err(AtomicCheckpointError::Store)?;
+        let record = prepare(id, write).map_err(TableBatchesError::from_store)?;
         let mut tx = self.write_tx();
         let metadata = self
             .checkpoint_metadata(&tx, id)
-            .map_err(AtomicCheckpointError::Store)?;
+            .map_err(TableBatchesError::from_store)?;
         let revision = write.next_revision(metadata)?;
         for table in tables_to_clear {
             self.stage_clear(&mut tx, table)
                 .map_err(|error| scoped(table, error))?;
         }
-        for (table, batch) in tables {
-            TableScope::new(table)
-                .map_err(StageError::from)
-                .and_then(|scope| self.stage_batch(&mut tx, &scope, batch))
-                .map_err(|error| scoped(table, error))?;
-        }
+        self.stage_batches(&mut tx, tables)?;
         self.stage_checkpoint::<P>(&mut tx, id, revision, record);
         tx.commit()
             .map(|()| revision)
-            .map_err(|error| AtomicCheckpointError::Store(FjallError::Io(error)))
+            .map_err(|error| TableBatchesError::from_store(FjallError::Io(error)).into())
     }
 
     fn stage_clear(
