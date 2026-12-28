@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.5](https://github.com/devrandom-labs/mnesis/compare/mnesis-postgres-v0.8.4...mnesis-postgres-v0.8.5) - 2026-12-28
+
+### Other
+
+- release v0.8.5 ([#446](https://github.com/devrandom-labs/mnesis/pull/446))
+
 ## [0.8.4](https://github.com/devrandom-labs/mnesis/compare/mnesis-postgres-v0.8.3...mnesis-postgres-v0.8.4) - 2026-12-27
 
 ### Added
