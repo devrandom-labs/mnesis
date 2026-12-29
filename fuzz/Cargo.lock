@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "mnesis"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "arrayvec",
  "thiserror",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "mnesis-store"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "aligned-vec",
  "arrayvec",
