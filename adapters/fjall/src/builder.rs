@@ -1,4 +1,5 @@
 use crate::Durability;
+use crate::clock::SystemClock;
 use crate::error::FjallError;
 #[cfg(feature = "projection")]
 use crate::partition::projection_defaults;
@@ -9,8 +10,10 @@ use crate::partition::{
 use crate::store::Storage;
 use crate::{BlockingConfig, FjallStore};
 use fjall::KeyspaceCreateOptions;
+use mnesis_store::table::ClockSource;
 use mnesis_wake::StreamNotifiers;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Builder for [`FjallStore`].
 ///
@@ -34,6 +37,7 @@ pub struct FjallStoreBuilder<S = (), E = ()> {
     durability: Durability,
     blocking: BlockingConfig,
     state_tables: StateTableMemory,
+    clock: Arc<dyn ClockSource>,
 }
 
 impl FjallStoreBuilder {
@@ -48,6 +52,7 @@ impl FjallStoreBuilder {
             durability: Durability::default(),
             blocking: BlockingConfig::default(),
             state_tables: StateTableMemory::standard(),
+            clock: Arc::new(SystemClock::default()),
         }
     }
 }
@@ -90,6 +95,20 @@ impl<S, E> FjallStoreBuilder<S, E> {
         self
     }
 
+    /// Replace the clock that decides when state-table rows expire. Each table
+    /// commit reads it once, inside its writer transaction.
+    ///
+    /// The default is the system clock in UNIX milliseconds, held at its latest
+    /// reading while the system clock is set back. A new open starts from the
+    /// system clock again, and the store saves no reading. Pass a
+    /// [`ManualClock`](mnesis_store::table::ManualClock) to expire rows without
+    /// waiting.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn ClockSource>) -> Self {
+        self.clock = clock;
+        self
+    }
+
     /// Choose whether the store maintains the `$all` cross-stream index.
     ///
     /// Defaults to [`AllIndex::Denormalized`] (a read-optimized `$all`). Set
@@ -122,6 +141,7 @@ impl<S, E> FjallStoreBuilder<S, E> {
             durability: self.durability,
             blocking: self.blocking,
             state_tables: self.state_tables,
+            clock: self.clock,
         }
     }
 
@@ -149,6 +169,7 @@ impl<S, E> FjallStoreBuilder<S, E> {
             durability: self.durability,
             blocking: self.blocking,
             state_tables: self.state_tables,
+            clock: self.clock,
         }
     }
 }
@@ -216,6 +237,7 @@ impl<S: KeyspaceConfig, E: KeyspaceConfig> FjallStoreBuilder<S, E> {
                 .with_all_index(self.all_index),
                 notifiers: StreamNotifiers::new(),
                 durability: self.durability,
+                clock: self.clock,
             },
             self.blocking,
         )

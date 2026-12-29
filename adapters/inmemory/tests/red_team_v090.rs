@@ -18,13 +18,13 @@ use mnesis_store::checkpoint::{
     CheckpointHydrated, CheckpointMode, CheckpointRejection, CheckpointStore, CheckpointWrite,
 };
 use mnesis_store::{
-    AppendError, AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, EntryHead,
-    ErrorProvenance, ExpectedEntry, ExpiredCursor, ExpiryTick, KeyCondition, KeyConflict,
-    MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS, MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN,
-    MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ScanLimit, ScanLimitError, ScopedTableBatch,
-    StateTableStore, StoreError, StreamKey, TableBatch, TableBatchBuildError, TableBatchesError,
-    TableEntry, TableError, TableIdError, TableKey, TableKeyError, TableMutation, TableRange,
-    TableRangeError, TableRejection,
+    AppendError, AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, EntryExpiry,
+    EntryHead, ErrorProvenance, ExpectedEntry, ExpiredCursor, ExpiryTick, KeyCondition,
+    KeyConflict, MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS, MAX_TABLE_ID_LEN,
+    MAX_TABLE_KEY_LEN, MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ScanLimit, ScanLimitError,
+    ScopedTableBatch, StateTableStore, StoreError, StreamKey, TableBatch, TableBatchBuildError,
+    TableBatchesError, TableEntry, TableError, TableIdError, TableKey, TableKeyError,
+    TableMutation, TableRange, TableRangeError, TableRejection,
 };
 use proptest::prelude::*;
 
@@ -36,6 +36,14 @@ fn tk(bytes: &[u8]) -> TableKey {
     match TableKey::try_from_slice(bytes) {
         Ok(key) => key,
         Err(err) => unreachable!("valid test key failed: {err}"),
+    }
+}
+
+/// The model's batches never use the store clock.
+fn at_tick(expiry: EntryExpiry) -> u64 {
+    match expiry {
+        EntryExpiry::AtTick(tick) => tick.as_raw(),
+        EntryExpiry::AfterMs(ttl) => unreachable!("the model never puts AfterMs({ttl})"),
     }
 }
 
@@ -305,15 +313,11 @@ impl RefModel {
         let mut put_count = 0_usize;
         for mutation in mutations {
             match mutation {
-                TableMutation::Put {
-                    key,
-                    value,
-                    expires_at,
-                } => {
+                TableMutation::Put { key, value, expiry } => {
                     put_count += 1;
                     working.insert(
                         key.as_bytes().to_vec(),
-                        (None, expires_at.map(ExpiryTick::as_raw), value.to_vec()),
+                        (None, expiry.map(at_tick), value.to_vec()),
                     );
                 }
                 TableMutation::Delete { key } => {

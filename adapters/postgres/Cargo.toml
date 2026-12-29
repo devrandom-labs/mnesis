@@ -20,6 +20,7 @@ snapshot = ["mnesis-store/snapshot"]
 tracing = ["dep:tracing"]
 
 [dependencies]
+blake3 = { workspace = true }
 bytes = { workspace = true, features = ["std"] }
 futures = { workspace = true, features = ["std", "async-await", "executor"] }
 mnesis = { version = "0.9.0", path = "../../crates/mnesis" }

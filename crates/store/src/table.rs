@@ -1,10 +1,19 @@
 //! Operational state tables: revisioned key/value rows with optional expiry.
 //!
-//! Tables hold mutable, non-event-sourced state beside the event log. The store
-//! never reads a clock: expiry is a caller-defined [`ExpiryTick`], and expired
+//! Tables hold mutable, non-event-sourced state beside the event log. Expired
 //! rows stay readable until the caller deletes them. Every put is assigned a
 //! store-wide revision that is never reused, so a revision precondition cannot
 //! be satisfied by a deleted and recreated row.
+//!
+//! An expiry is an [`ExpiryTick`] on one of two scales, and a table should keep
+//! to one of them:
+//!
+//! - The caller's own scale: [`EntryExpiry::AtTick`] with
+//!   [`ExpectedEntry::AbsentOrExpired`]. The store only compares ticks.
+//! - The store's clock, in milliseconds since the UNIX epoch:
+//!   [`EntryExpiry::AfterMs`] with [`ExpectedEntry::AbsentOrStoreExpired`].
+//!   Every commit reads that clock once, after it has excluded other writers,
+//!   so writers with skewed clocks agree on when a lease ends.
 
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
@@ -13,6 +22,8 @@ use core::fmt;
 use core::future::Future;
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::ops::{Bound, Deref, RangeBounds};
+#[cfg(target_has_atomic = "64")]
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use mnesis::Id;
@@ -206,8 +217,9 @@ impl ScanLimit {
     }
 }
 
-/// A point on the caller's expiry scale. The store only compares ticks; their
-/// unit and epoch belong to the caller.
+/// A point on an expiry scale. A tick the caller supplies has the caller's unit
+/// and epoch. A tick the store derives from its clock counts milliseconds since
+/// the UNIX epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExpiryTick(u64);
 
@@ -222,6 +234,89 @@ impl ExpiryTick {
     #[must_use]
     pub const fn as_raw(self) -> u64 {
         self.0
+    }
+}
+
+/// How a put specifies when its row expires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryExpiry {
+    /// Expire at this tick.
+    AtTick(ExpiryTick),
+    /// Expire this many milliseconds after the commit's reading of the store
+    /// clock.
+    AfterMs(NonZeroU64),
+}
+
+impl EntryExpiry {
+    /// The tick to store, given the commit's reading of the store clock.
+    ///
+    /// # Errors
+    /// [`TableRejection::ExpiryOverflow`] when the expiry lies beyond the last
+    /// tick.
+    pub fn resolve(self, store_now: ExpiryTick) -> Result<ExpiryTick, TableRejection> {
+        match self {
+            Self::AtTick(tick) => Ok(tick),
+            Self::AfterMs(ttl_ms) => store_now
+                .as_raw()
+                .checked_add(ttl_ms.get())
+                .map(ExpiryTick::from_raw)
+                .ok_or(TableRejection::ExpiryOverflow { store_now, ttl_ms }),
+        }
+    }
+}
+
+impl From<ExpiryTick> for EntryExpiry {
+    fn from(tick: ExpiryTick) -> Self {
+        Self::AtTick(tick)
+    }
+}
+
+/// The clock an embedded adapter reads, once per commit, to evaluate
+/// [`EntryExpiry::AfterMs`] and [`ExpectedEntry::AbsentOrStoreExpired`].
+///
+/// Readings count milliseconds since the UNIX epoch in production, or virtual
+/// milliseconds in a simulation. They must never decrease: a clock that steps
+/// back revives a lease that another writer may already have taken over.
+pub trait ClockSource: Send + Sync + fmt::Debug + 'static {
+    /// The current reading.
+    fn now_tick(&self) -> ExpiryTick;
+}
+
+/// A [`ClockSource`] that moves only when told to, for tests and simulations.
+///
+/// Absent on targets without 64-bit atomics.
+#[cfg(target_has_atomic = "64")]
+#[derive(Debug)]
+pub struct ManualClock(AtomicU64);
+
+#[cfg(target_has_atomic = "64")]
+impl ManualClock {
+    /// A clock that reads `initial_ms`.
+    #[must_use]
+    pub const fn new(initial_ms: u64) -> Self {
+        Self(AtomicU64::new(initial_ms))
+    }
+
+    /// Move forward by `delta_ms` and return the new reading. The clock stops
+    /// at `u64::MAX`, the last tick there is.
+    pub fn advance_ms(&self, delta_ms: u64) -> ExpiryTick {
+        let before = self.0.update(Ordering::AcqRel, Ordering::Acquire, |now| {
+            now.saturating_add(delta_ms)
+        });
+        ExpiryTick(before.saturating_add(delta_ms))
+    }
+
+    /// Set the reading. Setting an earlier one breaks the [`ClockSource`]
+    /// contract, which is only useful to test how a caller copes with it.
+    pub fn set_ms(&self, ms: u64) {
+        self.0.store(ms, Ordering::Release);
+    }
+}
+
+#[cfg(target_has_atomic = "64")]
+impl ClockSource for ManualClock {
+    fn now_tick(&self) -> ExpiryTick {
+        ExpiryTick(self.0.load(Ordering::Acquire))
     }
 }
 
@@ -315,10 +410,17 @@ pub enum ExpectedEntry {
     /// No row exists, or the row that exists is expired at this tick.
     ///
     /// Sound only where `expires_at` means "this row is dead from this tick
-    /// on". The store reads no clock, so the tick is the writer's reading: a
-    /// writer whose clock runs ahead would treat a live row as dead. Subtract
-    /// the largest clock skew you allow before passing it.
+    /// on". The tick is the writer's reading, not the store's: a writer whose
+    /// clock runs ahead would treat a live row as dead. Subtract the largest
+    /// clock skew you allow before passing it, or use
+    /// [`AbsentOrStoreExpired`](Self::AbsentOrStoreExpired).
     AbsentOrExpired(ExpiryTick),
+    /// No row exists, or the row that exists is expired at the commit's own
+    /// reading of the store clock.
+    ///
+    /// Sound only for rows whose expiry is on the store's scale: put with
+    /// [`EntryExpiry::AfterMs`], or at a UNIX-millisecond tick.
+    AbsentOrStoreExpired,
 }
 
 /// A precondition on one row.
@@ -331,21 +433,38 @@ pub struct KeyCondition {
 }
 
 impl KeyCondition {
-    /// Check this precondition against the row's current head, `None` when no
-    /// row exists.
+    /// [`check_at`](Self::check_at) for a caller without a store clock.
+    ///
+    /// The clock counts as reading tick 0, so
+    /// [`ExpectedEntry::AbsentOrStoreExpired`] refuses every row that expires
+    /// later. Adapters must use [`check_at`](Self::check_at).
     ///
     /// # Errors
     /// This precondition, with the revision found, when it does not hold.
     pub fn check(&self, actual: Option<EntryHead>) -> Result<(), KeyConflict> {
+        self.check_at(actual, NO_CLOCK)
+    }
+
+    /// Check this precondition against the row's current head, `None` when no
+    /// row exists, and the commit's reading of the store clock.
+    ///
+    /// # Errors
+    /// This precondition, with the revision found, when it does not hold.
+    pub fn check_at(
+        &self,
+        actual: Option<EntryHead>,
+        store_now: ExpiryTick,
+    ) -> Result<(), KeyConflict> {
+        let absent_or_expired =
+            |as_of| actual.is_none_or(|head: EntryHead| expired_at(head.expires_at, as_of));
         let holds = match self.expected {
             ExpectedEntry::Absent => actual.is_none(),
             ExpectedEntry::Revision(revision) => {
                 actual.is_some_and(|head| head.revision == revision)
             }
             ExpectedEntry::Present => actual.is_some(),
-            ExpectedEntry::AbsentOrExpired(as_of) => {
-                actual.is_none_or(|head| expired_at(head.expires_at, as_of))
-            }
+            ExpectedEntry::AbsentOrExpired(as_of) => absent_or_expired(as_of),
+            ExpectedEntry::AbsentOrStoreExpired => absent_or_expired(store_now),
         };
         if holds {
             Ok(())
@@ -359,6 +478,9 @@ impl KeyCondition {
     }
 }
 
+/// The reading that stands in for a store clock nobody read.
+const NO_CLOCK: ExpiryTick = ExpiryTick::from_raw(0);
+
 /// One precondition that did not hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyConflict {
@@ -370,22 +492,39 @@ pub struct KeyConflict {
     pub actual: Option<NonZeroU64>,
 }
 
-/// Check every precondition of a batch and report all that do not hold.
-///
-/// Conflicts keep condition order. Adapters call this inside their commit critical section,
-/// with a `lookup` that reads the row's state before the batch.
+/// [`check_all_at`] for a caller without a store clock; see
+/// [`KeyCondition::check`]. Adapters must use [`check_all_at`].
 ///
 /// # Errors
 /// [`TableRejection::Conflict`] when any precondition fails, or the first
 /// error `lookup` returns.
 pub fn check_all<E: From<TableRejection>>(
     conditions: &[KeyCondition],
+    lookup: impl FnMut(&TableKey) -> Result<Option<EntryHead>, E>,
+) -> Result<(), E> {
+    check_all_at(conditions, NO_CLOCK, lookup)
+}
+
+/// Check every precondition of a batch and report all that do not hold.
+///
+/// Conflicts keep condition order. Adapters call this inside their commit
+/// critical section, with a `lookup` that reads the row's state before the
+/// batch. `store_now` is the commit's one reading of the store clock, taken
+/// after the critical section began; the same reading resolves every
+/// [`EntryExpiry`] of the commit.
+///
+/// # Errors
+/// [`TableRejection::Conflict`] when any precondition fails, or the first
+/// error `lookup` returns.
+pub fn check_all_at<E: From<TableRejection>>(
+    conditions: &[KeyCondition],
+    store_now: ExpiryTick,
     mut lookup: impl FnMut(&TableKey) -> Result<Option<EntryHead>, E>,
 ) -> Result<(), E> {
     let mut conflicts = Vec::new();
     for condition in conditions {
         let actual = lookup(&condition.key)?;
-        conflicts.extend(condition.check(actual).err());
+        conflicts.extend(condition.check_at(actual, store_now).err());
     }
     let mut failed = conflicts.into_iter();
     failed.next().map_or(Ok(()), |first| {
@@ -494,8 +633,8 @@ pub enum TableMutation {
         key: TableKey,
         /// Row value.
         value: Bytes,
-        /// Replaces any earlier expiry, including with `None`.
-        expires_at: Option<ExpiryTick>,
+        /// Replaces any earlier expiry, including with `None`: never expires.
+        expiry: Option<EntryExpiry>,
     },
     /// Remove a row if it exists.
     Delete {
@@ -556,7 +695,7 @@ impl TableBatchBuilder {
         self
     }
 
-    /// Insert or replace a row.
+    /// Insert or replace a row that expires at a tick, or never.
     pub fn put(
         &mut self,
         key: TableKey,
@@ -566,7 +705,17 @@ impl TableBatchBuilder {
         self.mutations.push(TableMutation::Put {
             key,
             value,
-            expires_at,
+            expiry: expires_at.map(EntryExpiry::AtTick),
+        });
+        self
+    }
+
+    /// Insert or replace a row that expires.
+    pub fn put_expiring(&mut self, key: TableKey, value: Bytes, expiry: EntryExpiry) -> &mut Self {
+        self.mutations.push(TableMutation::Put {
+            key,
+            value,
+            expiry: Some(expiry),
         });
         self
     }
@@ -694,6 +843,14 @@ pub enum TableRejection {
     /// The next revision cannot be represented; never wrap or reset it.
     #[error("state table revision counter overflowed")]
     RevisionOverflow,
+    /// A put with [`EntryExpiry::AfterMs`] would expire beyond the last tick.
+    #[error("state table expiry overflowed: {ttl_ms} ms after store tick {}", store_now.as_raw())]
+    ExpiryOverflow {
+        /// The commit's reading of the store clock.
+        store_now: ExpiryTick,
+        /// The requested lifetime.
+        ttl_ms: NonZeroU64,
+    },
 }
 
 impl TableRejection {
@@ -702,9 +859,10 @@ impl TableRejection {
     pub fn conflicts(&self) -> impl Iterator<Item = &KeyConflict> {
         let (first, rest) = match self {
             Self::Conflict { first, rest } => (Some(first), rest.as_slice()),
-            Self::InvalidTableId(_) | Self::EntryTooLarge { .. } | Self::RevisionOverflow => {
-                (None, [].as_slice())
-            }
+            Self::InvalidTableId(_)
+            | Self::EntryTooLarge { .. }
+            | Self::RevisionOverflow
+            | Self::ExpiryOverflow { .. } => (None, [].as_slice()),
         };
         first.into_iter().chain(rest)
     }
@@ -834,7 +992,12 @@ pub trait StateTableStore: Send + Sync {
     /// its mutations in order, all atomically.
     ///
     /// Each put takes a revision greater than every revision the store has
-    /// assigned before, in any table, including to rows since deleted.
+    /// assigned before, in any table, including to rows since deleted. A row
+    /// that only a precondition names keeps its value and revision.
+    ///
+    /// The commit reads the store clock once, after it has excluded every other
+    /// writer of the rows it names. That reading decides
+    /// [`ExpectedEntry::AbsentOrStoreExpired`] and [`EntryExpiry::AfterMs`].
     fn commit_table_batch(
         &self,
         table: &impl Id,
@@ -863,6 +1026,13 @@ pub trait StateTableStore: Send + Sync {
     /// `None` when it states no such limit. A caller that keeps every batch at
     /// or below this, without a range delete, never causes the coarser lock.
     fn point_lock_keys(&self) -> Option<NonZeroUsize> {
+        None
+    }
+
+    /// Current reading of this store's clock when available locally without
+    /// storage I/O (in-memory and embedded stores), or `None` when the
+    /// authoritative clock lives on a remote database server.
+    fn current_store_tick(&self) -> Option<ExpiryTick> {
         None
     }
 }
@@ -917,6 +1087,10 @@ macro_rules! forward_state_tables {
 
             fn point_lock_keys(&self) -> Option<NonZeroUsize> {
                 S::point_lock_keys($inner(self))
+            }
+
+            fn current_store_tick(&self) -> Option<ExpiryTick> {
+                S::current_store_tick($inner(self))
             }
         }
     };

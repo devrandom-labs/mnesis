@@ -27,12 +27,14 @@ use mnesis_store::import::{
     AtomicAppend, AtomicAppendError, PlannedAppend, validate_atomic_runs, validate_distinct_targets,
 };
 use mnesis_store::store::{AllPosition, RawEventStore};
+use mnesis_store::table::ClockSource;
 use mnesis_store::value::SchemaVersion;
 use mnesis_store::wake::WakeSource;
 use mnesis_store::wire::{self, FrameOffsets};
 use mnesis_wake::{NotifyError, StreamNotifiers, WakeReg};
 
 mod checkpoint;
+mod clock;
 #[cfg(feature = "export")]
 mod export;
 mod inbox;
@@ -242,6 +244,7 @@ pub struct InMemoryStore {
     version_checkpoints: InMemoryCheckpointStore<Vec<u8>, Version>,
     all_checkpoints: InMemoryCheckpointStore<Vec<u8>, InMemoryAllPos>,
     tables: Mutex<table::Tables>,
+    clock: Arc<dyn ClockSource>,
 }
 
 impl InMemoryStore {
@@ -263,7 +266,21 @@ impl InMemoryStore {
             version_checkpoints: InMemoryCheckpointStore::new(),
             all_checkpoints: InMemoryCheckpointStore::new(),
             tables: Mutex::new(table::Tables::default()),
+            clock: Arc::new(clock::SystemClock::default()),
         }
+    }
+
+    /// Replace the clock that decides when state-table rows expire. Each table
+    /// commit reads it once, under the table lock.
+    ///
+    /// The default is the system clock in UNIX milliseconds, held at its latest
+    /// reading while the system clock is set back. Pass a
+    /// [`ManualClock`](mnesis_store::table::ManualClock) to expire rows without
+    /// waiting.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn ClockSource>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The configured read / refill batch size.

@@ -5,6 +5,11 @@
 //! and a required completion record. Normal [`decode_chunk`] rejects incomplete
 //! artifacts; [`salvage_chunk`] makes partial/legacy recovery explicit.
 //! See `docs/backup-format.md` for the wire format and migration procedure.
+//!
+//! A section heading is `{0: stream_id, ? 1: crc32c(stream_id)}`. The writer
+//! always adds the checksum, because an event block does not say which stream it
+//! belongs to: a damaged heading would otherwise hand intact events to another
+//! stream during salvage. Readers older than the field skip it.
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
@@ -366,7 +371,10 @@ impl<W: minicbor::encode::Write> ChunkWriter<W> {
             .sections
             .checked_add(1)
             .ok_or(WriteError::CountOverflow)?;
-        self.enc.encode(HeadingRepr { stream_id })?;
+        self.enc.encode(HeadingRepr {
+            stream_id,
+            crc: Some(crc32c::crc32c(stream_id)),
+        })?;
         self.sections = next;
         self.state = WriterState::Ready;
         Ok(SectionWriter { writer: self })
@@ -468,13 +476,63 @@ impl<W: minicbor::encode::Write> SectionWriter<'_, W> {
     }
 }
 
-/// Wire shape of a section heading map `{0: stream_id}`.
+/// Wire shape of a section heading map `{0: stream_id, 1: crc32c(stream_id)?}`.
+/// The checksum is absent from files written before it was added.
 #[derive(minicbor::Encode, minicbor::Decode)]
 #[cbor(map)]
 struct HeadingRepr<'a> {
     #[n(0)]
     #[cbor(with = "minicbor::bytes")]
     stream_id: &'a [u8],
+    #[n(1)]
+    crc: Option<u32>,
+}
+
+/// What a heading says about its own stream id.
+#[derive(Clone, Copy)]
+enum HeadingCheck {
+    Intact,
+    Damaged,
+    /// No checksum: only the whole-prefix evidence speaks for the id.
+    Absent,
+}
+
+impl HeadingRepr<'_> {
+    fn check(&self) -> HeadingCheck {
+        match self.crc {
+            Some(crc) if crc == crc32c::crc32c(self.stream_id) => HeadingCheck::Intact,
+            Some(_) => HeadingCheck::Damaged,
+            None => HeadingCheck::Absent,
+        }
+    }
+}
+
+/// Withhold the events of every section whose stream id cannot be trusted.
+/// Its blocks become [`ImportBlock::Corrupt`], at least one, so an import
+/// reports the section as damaged and writes nothing under that id.
+fn withhold_unattributable(
+    sections: &mut [StreamSection],
+    checks: &[HeadingCheck],
+    completion: &Result<(), CompletionError>,
+) {
+    // A missing completion record says that the file ends early, not that the
+    // bytes before the end changed. Any other failure does not exclude it.
+    let undisputed = matches!(
+        completion,
+        Ok(()) | Err(CompletionError::Missing | CompletionError::Legacy)
+    );
+    for (section, check) in sections.iter_mut().zip(checks) {
+        let trusted = match check {
+            HeadingCheck::Intact => true,
+            HeadingCheck::Damaged => false,
+            HeadingCheck::Absent => undisputed,
+        };
+        if !trusted {
+            let count = section.blocks.len().max(1);
+            section.blocks.clear();
+            section.blocks.resize_with(count, || ImportBlock::Corrupt);
+        }
+    }
 }
 
 /// Wire shape of a block body map. `global_seq` is deliberately absent —
@@ -696,6 +754,10 @@ pub fn decode_chunk(bytes: &[u8]) -> Result<Vec<StreamSection>, ChunkError> {
 /// Recover a prefix explicitly, retaining header and completion provenance.
 ///
 /// A torn final item is omitted; CRC-failed blocks remain [`ImportBlock::Corrupt`].
+/// So does every block of a section whose stream id is damaged, because its
+/// events cannot be attributed. A file from before headings had a checksum can
+/// only show that the prefix as a whole was altered; all its sections are then
+/// withheld this way.
 /// No completeness claim is made for format 1, including apparently intact files.
 ///
 /// # Errors
@@ -713,6 +775,7 @@ pub fn salvage_chunk(bytes: &[u8]) -> Result<SalvagedChunk, ChunkError> {
         origin: repr.origin.map(Bytes::copy_from_slice),
     };
     let mut sections: Vec<StreamSection> = Vec::new();
+    let mut checks = Vec::new();
     let mut event_count = 0_u64;
     let mut completion = Err(if header.format_version == 1 {
         CompletionError::Legacy
@@ -729,10 +792,13 @@ pub fn salvage_chunk(bytes: &[u8]) -> Result<SalvagedChunk, ChunkError> {
                 break;
             }
             Ok(Type::Map) => match decode_map::<HeadingRepr>(&mut d) {
-                Ok(heading) => sections.push(StreamSection {
-                    origin: Bytes::copy_from_slice(heading.stream_id),
-                    blocks: Vec::new(),
-                }),
+                Ok(heading) => {
+                    checks.push(heading.check());
+                    sections.push(StreamSection {
+                        origin: Bytes::copy_from_slice(heading.stream_id),
+                        blocks: Vec::new(),
+                    });
+                }
                 Err(e) if e.is_end_of_input() => break,
                 Err(source) => {
                     return Err(ChunkError::Decode {
@@ -767,6 +833,7 @@ pub fn salvage_chunk(bytes: &[u8]) -> Result<SalvagedChunk, ChunkError> {
             }
         }
     }
+    withhold_unattributable(&mut sections, &checks, &completion);
     Ok(SalvagedChunk {
         header,
         sections,
@@ -1002,6 +1069,79 @@ mod tests {
             decode_block(&mut decoder),
             Err(ChunkError::Malformed("trailing bytes in block body"))
         ));
+    }
+
+    /// One section per stream, two events each, and one flipped byte in the
+    /// first stream id. Returns how many events salvage still attributes.
+    fn salvaged_events_after_id_flip(mut bytes: Vec<u8>) -> Vec<usize> {
+        let id = bytes.windows(5).position(|w| w == b"alice").unwrap();
+        bytes[id] ^= 1;
+        assert!(decode_chunk(&bytes).is_err());
+        salvage_chunk(&bytes)
+            .unwrap()
+            .sections()
+            .iter()
+            .map(|section| {
+                let events = |b: &&ImportBlock| matches!(b, ImportBlock::Event(_));
+                section.blocks.iter().filter(events).count()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn damaged_heading_withholds_only_its_own_section() {
+        let events = || {
+            vec![
+                persisted(1, 1, "E", None, b"x"),
+                persisted(2, 1, "E", None, b"y"),
+            ]
+        };
+        let chunk = encode_chunk(
+            None,
+            &[
+                (b"alice".as_slice(), events()),
+                (b"bob".as_slice(), events()),
+            ],
+        );
+        assert_eq!(salvaged_events_after_id_flip(chunk.to_vec()), [0, 2]);
+
+        // The heading speaks for itself, so a torn file changes nothing.
+        let torn = chunk.len().checked_sub(1).unwrap();
+        assert_eq!(
+            salvaged_events_after_id_flip(chunk[..torn].to_vec()),
+            [0, 2]
+        );
+    }
+
+    #[test]
+    fn damaged_heading_of_an_empty_section_is_not_a_clean_section() {
+        let mut bytes = encode_chunk(None, &[(b"alice".as_slice(), vec![])]).to_vec();
+        let id = bytes.windows(5).position(|w| w == b"alice").unwrap();
+        bytes[id] ^= 1;
+        let recovered = salvage_chunk(&bytes).unwrap();
+        assert!(matches!(
+            recovered.sections()[0].blocks.as_slice(),
+            [ImportBlock::Corrupt]
+        ));
+    }
+
+    /// Files written before headings had a checksum stay readable. Only a failed
+    /// whole-prefix check withholds their events.
+    #[test]
+    fn heading_without_checksum_is_trusted_until_the_prefix_is_disputed() {
+        let mut prefix = header_bytes(None);
+        prefix.extend_from_slice(&[0xa1, 0x00, 0x45]);
+        prefix.extend_from_slice(b"alice");
+        prefix.extend_from_slice(&block_bytes(&persisted(1, 1, "E", None, b"x")));
+        let length = u64::try_from(prefix.len()).unwrap();
+        let complete = with_completion(&prefix, 1, 1, length, crc32c::crc32c(&prefix));
+
+        assert_eq!(decode_chunk(&complete).unwrap()[0].blocks.len(), 1);
+        assert!(matches!(
+            salvage_chunk(&prefix).unwrap().sections()[0].blocks[0],
+            ImportBlock::Event(_)
+        ));
+        assert_eq!(salvaged_events_after_id_flip(complete), [0]);
     }
 
     #[test]

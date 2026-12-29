@@ -4,15 +4,17 @@
 use core::fmt::Debug;
 use core::future::Future;
 use core::num::NonZeroU64;
+use core::time::Duration;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use mnesis_store::StreamKey;
 use mnesis_store::table::{
-    CommittedBatch, ExpectedEntry, ExpiryTick, KeyConflict, MAX_TABLE_SCAN_BYTES, ScanLimit,
-    StateTableStore, TableBatch, TableEntry, TableError, TableRange, TableRejection,
+    CommittedBatch, EntryExpiry, ExpectedEntry, ExpiryTick, KeyConflict, MAX_TABLE_SCAN_BYTES,
+    ScanLimit, StateTableStore, TableBatch, TableEntry, TableError, TableRange, TableRejection,
 };
 use tokio::sync::Barrier;
+use tokio::time::{sleep, timeout};
 
 use crate::table::{put_batch, put_one, tick, tid, tkey};
 
@@ -23,6 +25,43 @@ fn put_if(key: &[u8], expected: ExpectedEntry, value: &'static [u8]) -> TableBat
         .expect(tkey(key), expected)
         .put(tkey(key), Bytes::from_static(value), None);
     batch.build().expect("one condition and one put")
+}
+
+/// A lifetime no test outlives.
+pub(crate) const HOUR_MS: NonZeroU64 = NonZeroU64::new(3_600_000).expect("an hour is non-zero");
+
+/// A batch that takes the lease at `key`, for `ttl_ms` of store time, once the
+/// store finds it free.
+fn claim(key: &[u8], ttl_ms: NonZeroU64) -> TableBatch {
+    let mut batch = TableBatch::builder();
+    batch
+        .expect(tkey(key), ExpectedEntry::AbsentOrStoreExpired)
+        .put_expiring(
+            tkey(key),
+            Bytes::from_static(b"lease"),
+            EntryExpiry::AfterMs(ttl_ms),
+        );
+    batch.build().expect("one condition and one put")
+}
+
+pub(crate) async fn row<S: StateTableStore>(
+    store: &S,
+    table: &StreamKey,
+    key: &[u8],
+) -> TableEntry {
+    store
+        .get_entry(table, &tkey(key))
+        .await
+        .expect("get")
+        .expect("the row exists")
+}
+
+/// The store tick at which a row put with this lifetime was committed.
+fn committed_at(entry: &TableEntry, ttl_ms: NonZeroU64) -> u64 {
+    entry
+        .expires_at
+        .and_then(|at| at.as_raw().checked_sub(ttl_ms.get()))
+        .expect("AfterMs must store the commit's clock reading plus the lifetime")
 }
 
 fn conflicts<E: Debug>(outcome: Result<CommittedBatch, TableError<E>>) -> Vec<KeyConflict> {
@@ -442,4 +481,188 @@ where
         .commit_table_batch(&table, &put_batch(b"kept", Bytes::new(), None))
         .await
         .expect("a rejection must not block later writes");
+}
+
+/// Every precondition on a row the batch does not write leaves that row, and its
+/// revision, as they were.
+pub async fn condition_only_keys_are_never_written<S, C, F, Fut>(factory: &F)
+where
+    S: StateTableStore,
+    C: Send,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = (S, C)> + Send,
+{
+    let (store, _guard) = factory().await;
+    let table = tid(b"condition-only");
+    let live = put_one(&store, &table, b"live", b"v", None).await;
+    put_one(&store, &table, b"dead", b"v", Some(1)).await;
+    let before = rows(&store, &table).await;
+
+    let mut check = TableBatch::builder();
+    check
+        .expect(tkey(b"live"), ExpectedEntry::Revision(live))
+        .expect(tkey(b"dead"), ExpectedEntry::AbsentOrStoreExpired)
+        .expect(tkey(b"missing"), ExpectedEntry::Absent);
+    let checked = store
+        .commit_table_batch(&table, &check.clone().build().expect("three conditions"))
+        .await
+        .expect("every precondition holds");
+    assert_eq!(
+        checked,
+        CommittedBatch {
+            deleted_entries: 0,
+            last_revision: None,
+        }
+    );
+    assert_eq!(rows(&store, &table).await, before);
+
+    check.put(tkey(b"written"), Bytes::new(), None);
+    store
+        .commit_table_batch(&table, &check.build().expect("three conditions, one put"))
+        .await
+        .expect("every precondition still holds");
+    let mut after = rows(&store, &table).await;
+    after.retain(|entry| entry.key != tkey(b"written"));
+    assert_eq!(after, before, "a precondition must not write its row");
+}
+
+/// A lease lasts for its lifetime on the store's clock, then can be taken over.
+///
+/// The store's clock must run on its own here, in milliseconds.
+pub async fn store_clock_lease_is_held_until_it_expires<S, C, F, Fut>(factory: &F)
+where
+    S: StateTableStore,
+    C: Send,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = (S, C)> + Send,
+{
+    const SHORT_MS: NonZeroU64 = NonZeroU64::new(50).expect("50 is non-zero");
+    let (store, _guard) = factory().await;
+    let table = tid(b"store-lease");
+
+    store
+        .commit_table_batch(&table, &claim(b"held", HOUR_MS))
+        .await
+        .expect("an absent lease is free");
+    let held = row(&store, &table, b"held").await;
+    committed_at(&held, HOUR_MS);
+    assert_eq!(
+        conflicts(
+            store
+                .commit_table_batch(&table, &claim(b"held", HOUR_MS))
+                .await
+        ),
+        [KeyConflict {
+            key: tkey(b"held"),
+            expected: ExpectedEntry::AbsentOrStoreExpired,
+            actual: Some(held.revision),
+        }]
+    );
+    assert_eq!(row(&store, &table, b"held").await, held);
+
+    store
+        .commit_table_batch(&table, &claim(b"short", SHORT_MS))
+        .await
+        .expect("an absent lease is free");
+    let first = row(&store, &table, b"short").await;
+    let takeover = async {
+        while let Err(refused) = store
+            .commit_table_batch(&table, &claim(b"short", HOUR_MS))
+            .await
+        {
+            assert_eq!(conflicts(Err(refused)).len(), 1);
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(Duration::from_secs(10), takeover)
+        .await
+        .expect("a lease must become free once the store's clock reaches its expiry");
+    let second = row(&store, &table, b"short").await;
+    assert!(second.revision > first.revision);
+    assert!(
+        first
+            .expires_at
+            .is_some_and(|end| end.as_raw() <= committed_at(&second, HOUR_MS)),
+        "{second:?} must not be committed before {first:?} expired"
+    );
+}
+
+/// An expiry beyond the last tick is refused, never wrapped or shortened.
+pub async fn store_clock_expiry_overflow_changes_nothing<S, C, F, Fut>(factory: &F)
+where
+    S: StateTableStore,
+    C: Send,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = (S, C)> + Send,
+{
+    let (store, _guard) = factory().await;
+    let table = tid(b"expiry-overflow");
+    put_one(&store, &table, b"kept", b"v", None).await;
+    let before = rows(&store, &table).await;
+    let mut batch = TableBatch::builder();
+    batch.delete(tkey(b"kept")).put_expiring(
+        tkey(b"forever"),
+        Bytes::new(),
+        EntryExpiry::AfterMs(NonZeroU64::MAX),
+    );
+    let outcome = store
+        .commit_table_batch(&table, &batch.build().expect("batch"))
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            Err(TableError::Rejected(TableRejection::ExpiryOverflow {
+                ttl_ms: NonZeroU64::MAX,
+                ..
+            }))
+        ),
+        "an unrepresentable expiry must be rejected: {outcome:?}"
+    );
+    assert_eq!(rows(&store, &table).await, before);
+}
+
+/// Contending claims on a lease the store finds expired have exactly one winner.
+pub async fn concurrent_store_expired_claims_admit_exactly_one<S, C, F, Fut>(factory: &F)
+where
+    S: StateTableStore + 'static,
+    C: Send,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = (S, C)> + Send,
+{
+    const CONTENDERS: usize = 16;
+    let (backend, _guard) = factory().await;
+    let store = Arc::new(backend);
+    let table = tid(b"store-claim-race");
+    put_one(store.as_ref(), &table, b"lease", b"expired", Some(1)).await;
+
+    let barrier = Arc::new(Barrier::new(CONTENDERS));
+    let claims: Vec<_> = (0..CONTENDERS)
+        .map(|_| {
+            let shared = Arc::clone(&store);
+            let start = Arc::clone(&barrier);
+            let target = table.clone();
+            tokio::spawn(async move {
+                start.wait().await;
+                shared
+                    .commit_table_batch(&target, &claim(b"lease", HOUR_MS))
+                    .await
+            })
+        })
+        .collect();
+    let mut won = Vec::new();
+    let mut lost = Vec::new();
+    for contender in claims {
+        match contender.await.expect("join claim") {
+            Ok(committed) => won.extend(committed.last_revision),
+            refused => lost.extend(conflicts(refused)),
+        }
+    }
+    let [winner] =
+        <[NonZeroU64; 1]>::try_from(won).expect("exactly one claim on an expired lease must win");
+    let refusal = KeyConflict {
+        key: tkey(b"lease"),
+        expected: ExpectedEntry::AbsentOrStoreExpired,
+        actual: Some(winner),
+    };
+    assert_eq!(lost, vec![refusal; CONTENDERS - 1]);
 }

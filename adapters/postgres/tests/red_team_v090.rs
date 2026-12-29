@@ -22,6 +22,7 @@ mod limits;
 mod scratch;
 
 use std::fmt;
+#[cfg(feature = "projection")]
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -30,10 +31,12 @@ use mnesis_postgres::{
     PostgresError, PostgresPoolConfig, PostgresSessionLimits, PostgresSessionLimitsError,
     PostgresStore,
 };
+#[cfg(feature = "projection")]
+use mnesis_store::TableRange;
 use mnesis_store::{
     AppendError, ErrorProvenance, ExpectedEntry, ExpiryTick, ScanLimit, ScopedTableBatch,
     StateTableStore, StoreError, StreamKey, TableBatch, TableBatchesError, TableError, TableKey,
-    TableRange, TableRejection,
+    TableRejection,
 };
 
 fn tk(bytes: &[u8]) -> TableKey {

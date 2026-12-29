@@ -21,7 +21,7 @@ use mnesis_store::table::{AtomicCheckpointError, ScopedTableBatch};
 use mnesis_store::table::{
     CommittedBatch, ExpiredCursor, ExpiredPage, ExpiryTick, MAX_TABLE_SCAN_BYTES, ScanLimit,
     TableBatch, TableBatchesError, TableEntry, TableError, TableKey, TableMutation, TablePage,
-    TableRange, TableRejection, check_all, validate_table_id,
+    TableRange, TableRejection, check_all_at, validate_table_id,
 };
 use std::collections::HashSet;
 
@@ -157,7 +157,7 @@ impl Storage {
         batch: &TableBatch,
     ) -> Result<CommittedBatch, StageError> {
         let mut tx = self.write_tx();
-        let committed = self.stage_batch(&mut tx, scope, batch)?;
+        let committed = self.stage_batch(&mut tx, scope, self.clock.now_tick(), batch)?;
         tx.commit()
             .map(|()| committed)
             .map_err(|error| FjallError::Io(error).into())
@@ -170,7 +170,7 @@ impl Storage {
         tables: &[(StreamKey, TableBatch)],
     ) -> Result<Vec<CommittedBatch>, BatchesError> {
         let mut tx = self.write_tx();
-        let committed = self.stage_batches(&mut tx, tables)?;
+        let committed = self.stage_batches(&mut tx, self.clock.now_tick(), tables)?;
         tx.commit()
             .map(|()| committed)
             .map_err(|error| TableBatchesError::from_store(FjallError::Io(error)))
@@ -179,6 +179,7 @@ impl Storage {
     fn stage_batches(
         &self,
         tx: &mut SingleWriterWriteTx<'_>,
+        store_now: ExpiryTick,
         tables: &[(StreamKey, TableBatch)],
     ) -> Result<Vec<CommittedBatch>, BatchesError> {
         tables
@@ -186,20 +187,23 @@ impl Storage {
             .map(|(table, batch)| {
                 TableScope::new(table)
                     .map_err(StageError::from)
-                    .and_then(|scope| self.stage_batch(tx, &scope, batch))
+                    .and_then(|scope| self.stage_batch(tx, &scope, store_now, batch))
                     .map_err(|error| scoped(table, error))
             })
             .collect()
     }
 
     /// Check a batch against the table as staged so far, then stage it.
+    /// `store_now` is the commit's one clock reading, taken once `tx` was the
+    /// only writer.
     fn stage_batch(
         &self,
         tx: &mut SingleWriterWriteTx<'_>,
         scope: &TableScope,
+        store_now: ExpiryTick,
         batch: &TableBatch,
     ) -> Result<CommittedBatch, StageError> {
-        check_all(batch.conditions(), |key| {
+        check_all_at(batch.conditions(), store_now, |key| {
             let row = self.partitions.table_row(tx, scope, key)?;
             Ok::<_, StageError>(row.as_ref().map(TableEntry::head))
         })?;
@@ -212,11 +216,7 @@ impl Storage {
         };
         for mutation in batch.mutations() {
             let deleted = match mutation {
-                TableMutation::Put {
-                    key,
-                    value,
-                    expires_at,
-                } => {
+                TableMutation::Put { key, value, expiry } => {
                     let next = revision
                         .checked_add(1)
                         .and_then(NonZeroU64::new)
@@ -224,7 +224,7 @@ impl Storage {
                     let entry = TableEntry {
                         key: key.clone(),
                         revision: next,
-                        expires_at: *expires_at,
+                        expires_at: expiry.map(|e| e.resolve(store_now)).transpose()?,
                         value: value.clone(),
                     };
                     self.partitions.put_row(tx, scope, &entry)?;
@@ -297,6 +297,7 @@ impl Storage {
     ) -> Result<NonZeroU64, AtomicError> {
         let record = prepare(id, write).map_err(TableBatchesError::from_store)?;
         let mut tx = self.write_tx();
+        let store_now = self.clock.now_tick();
         let metadata = self
             .checkpoint_metadata(&tx, id)
             .map_err(TableBatchesError::from_store)?;
@@ -305,7 +306,7 @@ impl Storage {
             self.stage_clear(&mut tx, table)
                 .map_err(|error| scoped(table, error))?;
         }
-        self.stage_batches(&mut tx, tables)?;
+        self.stage_batches(&mut tx, store_now, tables)?;
         self.stage_checkpoint::<P>(&mut tx, id, revision, record);
         tx.commit()
             .map(|()| revision)

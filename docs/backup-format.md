@@ -12,14 +12,17 @@ fields remain mandatory.
 
 ```cddl
 header = {0: bstr, 1: uint, ? 2: bstr / null}
-heading = {0: bstr}
+heading = {0: bstr, ? 1: uint}
 block = [uint, bstr]
 body = {0: uint, 1: uint, 2: tstr, ? 3: bstr / null, 4: bstr}
 completion = #6.60000([uint, uint, uint, uint])
 ```
 
 Header key 0 is `h'6e786368'` (`nxch`), key 1 is the format version, and key 2
-is optional producer identity. A heading carries the exact stream ID bytes.
+is optional producer identity. A heading carries the exact stream ID bytes in
+key 0 and an optional `crc32c(stream_id)` in key 1 (always written by current
+writers so salvage can detect a damaged section heading before attributing
+intact event blocks).
 Each following block belongs to that heading until the next heading or
 completion. A block is `[crc32c(body_bytes), body_bytes]`. The body keys are
 event version, schema version, event type, optional metadata, and payload.

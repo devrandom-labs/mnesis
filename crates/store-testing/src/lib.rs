@@ -361,10 +361,13 @@
 //!   revisions, preconditions (including `AbsentOrExpired` at its boundary and
 //!   complete conflict reports), intra-batch aliasing, lexicographic/byte-capped
 //!   scans, expiry index paging/cleanup, defensive boundaries, and concurrent
-//!   CAS linearizability.
+//!   CAS linearizability. Leases on the store's clock (`EntryExpiry::AfterMs`,
+//!   `AbsentOrStoreExpired`) are checked against a clock that runs on its own in
+//!   UNIX milliseconds, so the factory must not install a manual one.
 //! - [`conformance_table_batches!`] — `commit_table_batches`: several tables
-//!   in one commit, all or nothing, with aligned results and one revision
-//!   sequence shared with projection commits.
+//!   in one commit, all or nothing, with aligned results, one clock reading,
+//!   and one revision sequence shared with projection commits. A table that is
+//!   only checked guards the commit and is never written.
 //! - [`conformance_commit_certainty!`] — a closed store refuses every call as
 //!   `NotApplied`, the refused writes left no trace, and the same writes commit
 //!   once the store is open again. Requires the `snapshot` feature.
@@ -889,6 +892,30 @@ macro_rules! conformance_state_table {
                 $factory,
                 $gate
             );
+            $crate::__conformance_case!(
+                table_conditions,
+                condition_only_keys_are_never_written,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_conditions,
+                store_clock_lease_is_held_until_it_expires,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                table_conditions,
+                store_clock_expiry_overflow_changes_nothing,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
+                multi_thread: table_conditions,
+                concurrent_store_expired_claims_admit_exactly_one,
+                $factory,
+                $gate
+            );
         }
     };
 }
@@ -1052,11 +1079,28 @@ macro_rules! conformance_table_batches {
                 $gate
             );
             $crate::__conformance_case!(
+                table_batches,
+                a_table_only_checked_guards_the_commit_and_stays_unchanged,
+                $factory,
+                $gate
+            );
+            $crate::__conformance_case!(
                 multi_thread: table_batches,
                 opposite_table_orders_commit_without_deadlock,
                 $factory,
                 $gate
             );
+
+            #[tokio::test]
+            async fn one_store_clock_reading_covers_every_table() {
+                if ($gate)() == $crate::Gate::Skip {
+                    return;
+                }
+                $crate::table_batches::one_store_clock_reading_covers_every_table(
+                    &$factory, $p1, $p2,
+                )
+                .await;
+            }
 
             #[tokio::test]
             async fn batches_and_checkpoint_commit_share_one_revision_sequence() {

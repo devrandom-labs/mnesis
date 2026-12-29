@@ -157,8 +157,9 @@ not widen an adapter's `NotApplied` list without a test on the real error.
 
 `StateTableStore::commit_table_batches` is a required method: a looping default
 would compile and not be atomic. Preconditions are decided only by
-`KeyCondition::check` / `check_all`; adapters supply the rows' heads and never
-compare revisions or expiries themselves.
+`KeyCondition::check_at` / `check_all_at`; adapters supply the rows' heads and one
+clock reading taken inside the commit critical section, and never compare
+revisions or expiries themselves. `check` / `check_all` have no store clock.
 
 ### Fjall contracts
 
@@ -189,6 +190,10 @@ for exact limits, migration, durability and lifetime contracts.
 Runtime sessions need `PostgresSessionLimits`: pools the adapter opens get them,
 and `from_pool` refuses a session without them. `tuning/autovacuum.sql` is an
 operator script outside the migration set; the schema stays at 9.
+
+State-table lock ids are BLAKE3 hashes derived in Rust. Changing their layout
+stops running versions from excluding each other. Written keys lock exclusively,
+keys that are only checked lock shared.
 
 ### Macros
 

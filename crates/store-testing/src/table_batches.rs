@@ -10,14 +10,15 @@ use bytes::Bytes;
 use mnesis_store::StreamKey;
 use mnesis_store::checkpoint::{CheckpointMode, CheckpointWrite};
 use mnesis_store::table::{
-    AtomicProjectionStore, CommittedBatch, ExpectedEntry, KeyConflict, ScopedTableBatch,
-    StateTableStore, TableBatch, TableBatchesError, TableEntry, TableRejection,
+    AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, EntryExpiry, ExpectedEntry,
+    KeyConflict, ScopedTableBatch, StateTableStore, TableBatch, TableBatchesError, TableEntry,
+    TableRejection,
 };
 use tokio::sync::Barrier;
 use tokio::time::timeout;
 
-use crate::table::{delete_batch, put_batch, put_one, tid, tkey};
-use crate::table_conditions::rows;
+use crate::table::{delete_batch, put_batch, put_one, tick, tid, tkey};
+use crate::table_conditions::{HOUR_MS, row, rows};
 
 const fn scoped<'a>(table: &'a StreamKey, batch: &'a TableBatch) -> ScopedTableBatch<'a> {
     ScopedTableBatch { table, batch }
@@ -360,4 +361,185 @@ where
         l[0].value, r[0].value,
         "the last commit must be the last one in both tables"
     );
+}
+
+/// Only a precondition, with no mutation.
+fn guard(key: &[u8], expected: ExpectedEntry) -> TableBatch {
+    let mut batch = TableBatch::builder();
+    batch.expect(tkey(key), expected);
+    batch.build().expect("one condition")
+}
+
+fn lease(key: &[u8], ttl_ms: NonZeroU64) -> TableBatch {
+    let mut batch = TableBatch::builder();
+    batch.put_expiring(tkey(key), Bytes::new(), EntryExpiry::AfterMs(ttl_ms));
+    batch.build().expect("one put")
+}
+
+/// One table can guard a commit to another. The guard decides the whole commit
+/// and is never written.
+pub async fn a_table_only_checked_guards_the_commit_and_stays_unchanged<S, C, F, Fut>(factory: &F)
+where
+    S: StateTableStore,
+    C: Send,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = (S, C)> + Send,
+{
+    let (store, _guard) = factory().await;
+    let guards = tid(b"guard-rows");
+    let target = tid(b"guarded-rows");
+    let live = put_one(&store, &guards, b"live", b"v", None).await;
+    let dead = put_one(&store, &guards, b"dead", b"v", Some(1)).await;
+    store
+        .commit_table_batches(&[scoped(&guards, &lease(b"leased", HOUR_MS))])
+        .await
+        .expect("take the lease");
+    let leased = row(&store, &guards, b"leased").await.revision;
+    let before = rows(&store, &guards).await;
+
+    let admitted: [(&[u8], ExpectedEntry); 8] = [
+        (b"live", ExpectedEntry::Revision(live)),
+        (b"live", ExpectedEntry::Present),
+        (b"leased", ExpectedEntry::Revision(leased)),
+        (b"missing", ExpectedEntry::Absent),
+        (b"missing", ExpectedEntry::AbsentOrExpired(tick(0))),
+        (b"missing", ExpectedEntry::AbsentOrStoreExpired),
+        (b"dead", ExpectedEntry::AbsentOrExpired(tick(1))),
+        (b"dead", ExpectedEntry::AbsentOrStoreExpired),
+    ];
+    for (index, (key, expected)) in (0_u8..).zip(admitted) {
+        let written = [index];
+        let check = guard(key, expected);
+        let write = put(&written, b"v");
+        let mut tables = [scoped(&guards, &check), scoped(&target, &write)];
+        if index % 2 == 1 {
+            tables.reverse();
+        }
+        let outcome = store.commit_table_batches(&tables).await;
+        assert!(outcome.is_ok(), "{expected:?} on {key:?}: {outcome:?}");
+        assert_eq!(row(&store, &target, &written).await.value.as_ref(), b"v");
+        assert_eq!(
+            rows(&store, &guards).await,
+            before,
+            "{expected:?} must not write the row it checks"
+        );
+    }
+
+    let landed = rows(&store, &target).await;
+    let refused: [(&[u8], ExpectedEntry, Option<NonZeroU64>); 7] = [
+        (b"live", ExpectedEntry::Revision(dead), Some(live)),
+        (b"missing", ExpectedEntry::Revision(live), None),
+        (b"live", ExpectedEntry::Absent, Some(live)),
+        (b"missing", ExpectedEntry::Present, None),
+        (b"dead", ExpectedEntry::AbsentOrExpired(tick(0)), Some(dead)),
+        (b"live", ExpectedEntry::AbsentOrStoreExpired, Some(live)),
+        (b"leased", ExpectedEntry::AbsentOrStoreExpired, Some(leased)),
+    ];
+    for (key, expected, actual) in refused {
+        let check = guard(key, expected);
+        let write = put(b"leak", b"leaked");
+        let mut tables = [scoped(&guards, &check), scoped(&target, &write)];
+        for _ in 0..2 {
+            let outcome = store.commit_table_batches(&tables).await;
+            let Err(TableBatchesError::TableRejected { table, rejection }) = outcome else {
+                panic!("{expected:?} on {key:?} must reject the commit: {outcome:?}");
+            };
+            assert_eq!(table, guards);
+            assert_eq!(
+                rejection.conflicts().cloned().collect::<Vec<_>>(),
+                [KeyConflict {
+                    key: tkey(key),
+                    expected,
+                    actual,
+                }]
+            );
+            assert_eq!(
+                both(&store, (&guards, &target)).await,
+                (before.clone(), landed.clone()),
+                "a failed guard must leave every table unchanged"
+            );
+            tables.reverse();
+        }
+    }
+}
+
+/// Every expiry and precondition of a commit uses one reading of the store
+/// clock, in plain and projection commits alike.
+pub async fn one_store_clock_reading_covers_every_table<S, P, C, F, Fut>(factory: &F, p1: P, p2: P)
+where
+    S: AtomicProjectionStore<P>,
+    P: Copy + Ord + Debug + Send + Sync + 'static,
+    C: Send,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = (S, C)> + Send,
+{
+    let (store, _guard) = factory().await;
+    let left = tid(b"clock-left");
+    let right = tid(b"clock-right");
+    let checkpoint = tid(b"clock-checkpoint");
+    let two_hours = HOUR_MS
+        .checked_mul(NonZeroU64::new(2).expect("2"))
+        .expect("fits");
+    let long = lease(b"plain", two_hours);
+    let short = lease(b"plain", HOUR_MS);
+    store
+        .commit_table_batches(&[scoped(&left, &long), scoped(&right, &short)])
+        .await
+        .expect("plain commit");
+
+    let write = |expected, position| CheckpointWrite {
+        expected,
+        schema_version: NonZeroU32::MIN,
+        position,
+        state: const { &Vec::new() },
+        mode: CheckpointMode::Advance,
+    };
+    let long_projected = lease(b"projected", two_hours);
+    let short_projected = lease(b"projected", HOUR_MS);
+    let saved = store
+        .commit_checkpoint_with_tables(
+            &checkpoint,
+            write(None, p1),
+            &[],
+            &[
+                scoped(&left, &long_projected),
+                scoped(&right, &short_projected),
+            ],
+        )
+        .await
+        .expect("projection commit");
+    for key in [b"plain".as_slice(), b"projected"] {
+        let expiry = async |table| {
+            let entry = row(&store, table, key).await;
+            entry.expires_at.expect("a lease expires").as_raw()
+        };
+        assert_eq!(
+            expiry(&left).await.checked_sub(expiry(&right).await),
+            Some(HOUR_MS.get()),
+            "both tables must use one clock reading"
+        );
+    }
+
+    // The projection path also refuses a live lease on the store's clock.
+    let before = both(&store, (&left, &right)).await;
+    let check = guard(b"projected", ExpectedEntry::AbsentOrStoreExpired);
+    let outcome = store
+        .commit_checkpoint_with_tables(
+            &checkpoint,
+            write(Some(saved), p2),
+            &[],
+            &[scoped(&left, &put(b"leak", b"v")), scoped(&right, &check)],
+        )
+        .await;
+    assert!(
+        matches!(
+            &outcome,
+            Err(AtomicCheckpointError::Tables(TableBatchesError::TableRejected {
+                table,
+                rejection: TableRejection::Conflict { .. },
+            })) if *table == right
+        ),
+        "a live lease must refuse the projection commit: {outcome:?}"
+    );
+    assert_eq!(both(&store, (&left, &right)).await, before);
 }

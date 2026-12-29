@@ -285,6 +285,10 @@ impl StateTableStore for FjallStore {
     fn point_lock_keys(&self) -> Option<NonZeroUsize> {
         Some(NonZeroUsize::MAX)
     }
+
+    fn current_store_tick(&self) -> Option<ExpiryTick> {
+        Some(self.storage.clock.now_tick())
+    }
 }
 
 /// Cross-thread work must own its inputs. Values are shared `Bytes`, so this

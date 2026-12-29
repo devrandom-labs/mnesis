@@ -16,6 +16,9 @@ mod limits;
 #[path = "support/scratch.rs"]
 mod scratch;
 
+#[path = "support/table_lock.rs"]
+mod table_lock;
+
 #[cfg(feature = "projection")]
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
@@ -44,7 +47,7 @@ use scratch::Scratch;
 const DEADLINE: Duration = Duration::from_secs(10);
 const SUT: &str = "mnesis-certainty";
 
-const LOCK_TABLE: &str = "SELECT pg_advisory_xact_lock(hash_record_extended(ROW($1::bytea), 727))";
+const LOCK_TABLE: &str = "SELECT pg_advisory_xact_lock($1)";
 
 /// A store on its own pool, whose sessions carry the name [`SUT`].
 struct Sut {
@@ -230,7 +233,7 @@ async fn lock_timeout_is_not_applied() {
     let rows = table("rows");
     let mut holder = scratch.control.begin().await.unwrap();
     sqlx::query(LOCK_TABLE)
-        .bind(rows.as_bytes())
+        .bind(table_lock::lock_id(rows.as_bytes(), None))
         .execute(&mut *holder)
         .await
         .unwrap();
@@ -311,7 +314,7 @@ async fn idle_transaction_releases_its_locks() {
     let rows = table("rows");
     let mut holder = silent.begin().await.unwrap();
     sqlx::query(LOCK_TABLE)
-        .bind(rows.as_bytes())
+        .bind(table_lock::lock_id(rows.as_bytes(), None))
         .execute(&mut *holder)
         .await
         .unwrap();

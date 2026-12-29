@@ -1,8 +1,10 @@
+use core::any::TypeId;
 use core::num::NonZeroU32;
 
 use mnesis::{Aggregate, AggregateRoot, DomainEvent, EventOf, Events, KernelError, Version};
 
 use crate::repository::{ReplayFrom, Repository};
+use crate::saga::CommittedReaction;
 use crate::state;
 
 /// Snapshot-aware repository decorator.
@@ -20,6 +22,14 @@ use crate::state;
 ///   events. On miss or schema mismatch, falls back to full event replay via
 ///   the inner repository. Optionally creates a snapshot after a full replay
 ///   (lazy/on-read snapshotting) if `snapshot_on_read` is enabled.
+///
+///   A snapshot can be newer than the stream, for example after the event log
+///   was restored to an earlier point. The read that fetches the later events
+///   also checks that the stream reaches the snapshot. If the stream has events
+///   but ends earlier, the snapshot is ignored, the stream is replayed in full
+///   and the snapshot is replaced. An **empty** stream does not contradict a
+///   snapshot: the state is taken from it. After restoring a log to a point
+///   before an aggregate existed, clear its snapshots too.
 ///
 /// - **Save:** delegates event persistence to the inner repository, then
 ///   checks the trigger to optionally persist a snapshot of the current state.
@@ -75,12 +85,25 @@ where
     type Position = <R as Repository<A>>::Position;
 
     async fn load(&self, id: A::Id) -> Result<AggregateRoot<A>, Self::Error> {
-        // Snapshot hit → partial replay from snapshot version.
-        if let Some((root, from)) = self.try_load_from_snapshot::<A>(&id).await {
-            return match from {
-                Some(next) => self.inner.replay_from(root, next).await,
-                None => Ok(root),
+        if let Some((root, at)) = self.try_load_from_snapshot::<A>(&id).await {
+            // No stream can be appended up to the last two versions, so a
+            // snapshot there is taken as supplied. The last has no successor
+            // and needs no read at all.
+            let Some(next) = at.next() else {
+                return Ok(root);
             };
+            let (resumed, reached) = self.inner.resume(root, at).await?;
+            if reached || next.next().is_none() {
+                return Ok(resumed);
+            }
+            let replayed = self.inner.load(id).await?;
+            let Some(version) = replayed.version() else {
+                return Ok(resumed);
+            };
+            // Left in place, the snapshot would match again once the stream
+            // grew past it, with events it never contained.
+            self.try_save_snapshot::<A>(&replayed, version).await;
+            return Ok(replayed);
         }
 
         // Fallback: full replay.
@@ -105,21 +128,33 @@ where
         // position straight through — snapshotting is best-effort decoration
         // and never changes the position the events landed at (#330).
         let position = self.inner.save(aggregate, events).await?;
-
-        // Snapshot after save when the trigger fires. `events` is non-empty
-        // (`&Events<_, N>`), so a successful save always advances the version.
-        let Some(new_version) = aggregate.version() else {
-            return Ok(position);
-        };
-        if self.trigger.should_persist(
-            old_version,
-            new_version,
-            events.iter().map(DomainEvent::name),
-        ) {
-            self.try_save_snapshot::<A>(aggregate, new_version).await;
-        }
-
+        self.snapshot_after_save(old_version, aggregate, events)
+            .await;
         Ok(position)
+    }
+
+    async fn save_reaction<const N: usize>(
+        &self,
+        aggregate: &mut AggregateRoot<A>,
+        events: &Events<EventOf<A>, N>,
+        trigger: TypeId,
+    ) -> Result<Self::Position, Self::Error> {
+        let old_version = aggregate.version();
+        let position = self.inner.save_reaction(aggregate, events, trigger).await?;
+        self.snapshot_after_save(old_version, aggregate, events)
+            .await;
+        Ok(position)
+    }
+
+    async fn recover_reaction<I: Send>(
+        &self,
+        aggregate: &AggregateRoot<A>,
+        trigger: TypeId,
+        project: fn(&EventOf<A>) -> Option<I>,
+    ) -> Result<Option<CommittedReaction<I>>, Self::Error> {
+        self.inner
+            .recover_reaction(aggregate, trigger, project)
+            .await
     }
 }
 
@@ -129,8 +164,33 @@ where
     SS: Send + Sync,
     T: Send + Sync,
 {
-    /// Return a restored root and optional tail start on a snapshot hit.
-    /// At `u64::MAX`, the hit has no possible successor and needs no replay.
+    /// Snapshot after a save when the trigger fires.
+    async fn snapshot_after_save<A, const N: usize>(
+        &self,
+        old_version: Option<Version>,
+        aggregate: &AggregateRoot<A>,
+        events: &Events<EventOf<A>, N>,
+    ) where
+        A: Aggregate,
+        SS: state::SnapshotStore<A::State, Version>,
+        T: state::PersistTrigger,
+        EventOf<A>: DomainEvent,
+    {
+        // `events` is non-empty (`&Events<_, N>`), so a successful save always
+        // advances the version.
+        let Some(new_version) = aggregate.version() else {
+            return;
+        };
+        if self.trigger.should_persist(
+            old_version,
+            new_version,
+            events.iter().map(DomainEvent::name),
+        ) {
+            self.try_save_snapshot::<A>(aggregate, new_version).await;
+        }
+    }
+
+    /// Return a restored root and its version on a snapshot hit.
     /// Returns `None` on miss, schema mismatch, or any error (best-effort).
     #[cfg_attr(
         feature = "tracing",
@@ -145,10 +205,7 @@ where
         clippy::match_same_arms,
         reason = "stale and absent record distinct tracing fields when tracing is enabled"
     )]
-    async fn try_load_from_snapshot<A>(
-        &self,
-        id: &A::Id,
-    ) -> Option<(AggregateRoot<A>, Option<Version>)>
+    async fn try_load_from_snapshot<A>(&self, id: &A::Id) -> Option<(AggregateRoot<A>, Version)>
     where
         A: Aggregate,
         SS: state::SnapshotStore<A::State, Version>,
@@ -191,7 +248,7 @@ where
             }
         };
         let root = AggregateRoot::<A>::restore(id.clone(), typed_state, version);
-        Some((root, version.next()))
+        Some((root, version))
     }
 
     /// Best-effort snapshot save. Errors are silently ignored.

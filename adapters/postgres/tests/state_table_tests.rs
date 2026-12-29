@@ -14,9 +14,11 @@ mod database;
 #[path = "support/limits.rs"]
 mod limits;
 
+#[path = "support/table_lock.rs"]
+mod table_lock;
+
 use std::num::{NonZeroU32, NonZeroU64};
 use std::pin::pin;
-#[cfg(feature = "projection")]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,20 +33,20 @@ use mnesis_store::checkpoint::{
 use mnesis_store::envelope::{PendingBatch, pending_envelope};
 use mnesis_store::store::AllWatermarkStore;
 #[cfg(feature = "projection")]
+use mnesis_store::table::{AtomicCheckpointError, AtomicProjectionStore};
 use mnesis_store::table::{
-    AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch, TableBatchesError,
-};
-use mnesis_store::table::{
-    CommittedBatch, ExpectedEntry, ExpiredCursor, ExpiryTick, KeyConflict, MAX_TABLE_ID_LEN,
-    MAX_TABLE_KEY_LEN, ScanLimit, StateTableStore, TableBatch, TableEntry, TableError, TableKey,
-    TableRange, TableRejection,
+    CommittedBatch, EntryExpiry, ExpectedEntry, ExpiredCursor, ExpiryTick, KeyConflict,
+    MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, ScanLimit, ScopedTableBatch, StateTableStore, TableBatch,
+    TableBatchesError, TableEntry, TableError, TableKey, TableRange, TableRejection,
 };
 use mnesis_store::{RawEventStore, StreamKey};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use table_lock::lock_id;
 #[cfg(feature = "projection")]
 use tokio::sync::Barrier;
-use tokio::time::timeout;
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
 
 async fn fixture() -> Option<(PostgresStore, PgPool)> {
     let url = database::url()?;
@@ -1062,13 +1064,10 @@ async fn advisory_locks_share_table_up_to_64_keys_and_escalate_at_65_keys_or_ran
 
     let mut held = pool.begin().await.unwrap();
     sqlx::query(
-        "SELECT pg_catalog.pg_advisory_xact_lock_shared( \
-             pg_catalog.hash_record_extended(ROW($1::pg_catalog.bytea), 727)), \
-         pg_catalog.pg_advisory_xact_lock( \
-             pg_catalog.hash_record_extended(ROW($1::pg_catalog.bytea, $2::pg_catalog.bytea), 719))",
+        "SELECT pg_catalog.pg_advisory_xact_lock_shared($1), pg_catalog.pg_advisory_xact_lock($2)",
     )
-    .bind(table.as_bytes())
-    .bind(blocked_key.as_bytes())
+    .bind(lock_id(table.as_bytes(), None))
+    .bind(lock_id(table.as_bytes(), Some(blocked_key.as_bytes())))
     .execute(&mut *held)
     .await
     .unwrap();
@@ -1473,4 +1472,344 @@ async fn collect_corrupt_expiry_and_key_results(
     .await
     .unwrap();
     vec![neg_exp, over_exp, empty_key_scan]
+}
+
+// ---------------------------------------------------------------------------
+// 6. Checked keys lock shared, changed keys lock exclusively, and the server
+//    clock is read once the locks are held
+// ---------------------------------------------------------------------------
+
+type Batches = Result<Vec<CommittedBatch>, TableBatchesError<PostgresError>>;
+
+const GUARDED: &[u8] = b"guarded-entries";
+const LEASES: &[u8] = b"shard-leases";
+const HOT: &[u8] = b"hot";
+
+fn table(id: &[u8]) -> StreamKey {
+    StreamKey::from_slice(id)
+}
+
+fn put_one(key: &[u8], value: &'static [u8]) -> TableBatch {
+    let mut batch = TableBatch::builder();
+    batch.put(tkey(key), Bytes::from_static(value), None);
+    batch.build().unwrap()
+}
+
+/// Require `expected` of `checked`, and write `written`, in one table.
+fn check_then_put(checked: &[u8], expected: ExpectedEntry, written: &[u8]) -> TableBatch {
+    let mut batch = TableBatch::builder();
+    batch
+        .expect(tkey(checked), expected)
+        .put(tkey(written), Bytes::from_static(b"decided"), None);
+    batch.build().unwrap()
+}
+
+/// Write `entity` under the lease, which is checked and never written.
+fn guarded_commit(
+    store: &Arc<PostgresStore>,
+    revision: NonZeroU64,
+    entity: Vec<u8>,
+) -> JoinHandle<Batches> {
+    let shared = Arc::clone(store);
+    tokio::spawn(async move {
+        let mut check = TableBatch::builder();
+        check.expect(tkey(HOT), ExpectedEntry::Revision(revision));
+        shared
+            .commit_table_batches(&[
+                ScopedTableBatch {
+                    table: &table(LEASES),
+                    batch: &check.build().unwrap(),
+                },
+                ScopedTableBatch {
+                    table: &table(GUARDED),
+                    batch: &put_one(&entity, b"new"),
+                },
+            ])
+            .await
+    })
+}
+
+/// Wait until exactly `count` sessions of this database wait for an advisory lock.
+async fn advisory_waiters(pool: &PgPool, count: i64) {
+    let reached = async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting == count {
+                return;
+            }
+            sleep(Duration::from_millis(2)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), reached)
+        .await
+        .expect("the expected sessions must wait for an advisory lock");
+}
+
+/// Wait until a session holds this advisory lock shared.
+async fn held_shared(pool: &PgPool, id: i64) {
+    let reached = async {
+        // `classid` and `objid` are the halves of a bigint advisory lock id.
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND granted \
+             AND mode = 'ShareLock' AND objsubid = 1 \
+             AND (classid::bigint << 32) | objid::bigint = $1)",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        {
+            sleep(Duration::from_millis(2)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), reached)
+        .await
+        .expect("a checked key must be locked shared");
+}
+
+/// A store whose sessions outlast a lock wait on a loaded machine.
+async fn patient_store() -> Arc<PostgresStore> {
+    let limits = PostgresSessionLimits::new(
+        Duration::from_secs(10),
+        Duration::from_secs(20),
+        Duration::from_secs(30),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .after_connect(move |connection, _| Box::pin(limits.apply(connection)))
+        .connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    Arc::new(PostgresStore::from_pool(pool).await.unwrap())
+}
+
+/// Run two commits that both wait at the table lock, so that both transactions
+/// are open before either one reads. Returns how many committed.
+async fn overlap(
+    (store, pool): (&Arc<PostgresStore>, &PgPool),
+    rows: &StreamKey,
+    batches: [TableBatch; 2],
+) -> usize {
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(lock_id(rows.as_bytes(), None))
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let racing = batches.map(|batch| {
+        let (shared, target) = (Arc::clone(store), rows.clone());
+        tokio::spawn(async move { shared.commit_table_batch(&target, &batch).await })
+    });
+    advisory_waiters(pool, 2).await;
+    gate.rollback().await.unwrap();
+
+    let mut committed = 0;
+    for racer in racing {
+        let outcome = timeout(Duration::from_secs(15), racer)
+            .await
+            .expect("crossed checks and writes must not deadlock")
+            .unwrap();
+        match outcome {
+            Ok(_) => committed += 1,
+            Err(TableError::Rejected(TableRejection::Conflict { rest, .. })) => {
+                assert_eq!(rest, []);
+            }
+            Err(other) => panic!("the loser must see a conflict: {other:?}"),
+        }
+    }
+    committed
+}
+
+/// Each commit checks the row the other one updates. Were both to commit, each
+/// would have decided on a row that no longer was what it checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crossed_revision_checks_and_updates_admit_one_commit() {
+    let Some((_, pool)) = fixture().await else {
+        return;
+    };
+    let store = patient_store().await;
+    for round in 0..8 {
+        let rows = table(format!("skew-update-{round}").as_bytes());
+        let mut seeded = Vec::new();
+        for key in [b"k1", b"k2"] {
+            let committed = store
+                .commit_table_batch(&rows, &put_one(key, b"seed"))
+                .await
+                .unwrap();
+            seeded.push(ExpectedEntry::Revision(committed.last_revision.unwrap()));
+        }
+        let committed = overlap(
+            (&store, &pool),
+            &rows,
+            [
+                check_then_put(b"k1", seeded[0], b"k2"),
+                check_then_put(b"k2", seeded[1], b"k1"),
+            ],
+        )
+        .await;
+        assert_eq!(committed, 1, "round {round}");
+    }
+}
+
+/// The same with rows that do not exist, which no row lock could protect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crossed_absence_checks_and_inserts_admit_one_commit() {
+    let Some((_, pool)) = fixture().await else {
+        return;
+    };
+    let store = patient_store().await;
+    for round in 0..8 {
+        let rows = table(format!("skew-insert-{round}").as_bytes());
+        let committed = overlap(
+            (&store, &pool),
+            &rows,
+            [
+                check_then_put(b"k1", ExpectedEntry::Absent, b"k2"),
+                check_then_put(b"k2", ExpectedEntry::Absent, b"k1"),
+            ],
+        )
+        .await;
+        assert_eq!(committed, 1, "round {round}");
+        let landed = store
+            .scan_entries(&rows, &TableRange::all(), ScanLimit::MAX)
+            .await
+            .unwrap();
+        assert_eq!(landed.entries.len(), 1, "round {round}");
+    }
+}
+
+/// A commit paused with its locks held lets every commit under the same lease
+/// through, and holds back the one that takes the lease over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commits_under_one_lease_run_together_and_a_takeover_waits_for_them() {
+    let Some((_, pool)) = fixture().await else {
+        return;
+    };
+    let store = patient_store().await;
+    let leases = table(LEASES);
+    let revision = store
+        .commit_table_batch(&leases, &put_one(HOT, b"owner-1"))
+        .await
+        .unwrap()
+        .last_revision
+        .unwrap();
+    store
+        .commit_table_batch(&table(GUARDED), &put_one(b"paused", b"old"))
+        .await
+        .unwrap();
+    let before = store.get_entry(&leases, &tkey(HOT)).await.unwrap();
+
+    // The paused commit takes its advisory locks, then waits for this row lock.
+    let mut row = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM mnesis.state_entries WHERE entry_key = 'paused' FOR UPDATE")
+        .execute(&mut *row)
+        .await
+        .unwrap();
+    let paused = guarded_commit(&store, revision, b"paused".to_vec());
+    held_shared(&pool, lock_id(LEASES, Some(HOT))).await;
+
+    let peers: Vec<_> = (0_u8..16)
+        .map(|peer| guarded_commit(&store, revision, vec![b'p', peer]))
+        .collect();
+    for peer in peers {
+        let committed = timeout(Duration::from_secs(5), peer)
+            .await
+            .expect("commits that only check the lease must not wait for each other")
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed[0].last_revision, None);
+    }
+    assert!(!paused.is_finished(), "the first commit must still be open");
+
+    let takeover = {
+        let (shared, target) = (Arc::clone(&store), leases.clone());
+        tokio::spawn(async move {
+            shared
+                .commit_table_batch(&target, &put_one(HOT, b"owner-2"))
+                .await
+        })
+    };
+    advisory_waiters(&pool, 1).await;
+    assert_eq!(store.get_entry(&leases, &tkey(HOT)).await.unwrap(), before);
+    let row_locker: String =
+        sqlx::query_scalar("SELECT xmax::text FROM mnesis.state_entries WHERE entry_key = $1")
+            .bind(HOT)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row_locker, "0", "checking the lease must not mark its row");
+
+    row.rollback().await.unwrap();
+    paused.await.unwrap().unwrap();
+    let taken = takeover.await.unwrap().unwrap().last_revision.unwrap();
+    assert!(taken > revision);
+
+    let stale = guarded_commit(&store, revision, b"stale".to_vec())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &stale,
+            Err(TableBatchesError::TableRejected {
+                rejection: TableRejection::Conflict {
+                    first: KeyConflict { actual: Some(found), .. },
+                    ..
+                },
+                ..
+            }) if *found == taken
+        ),
+        "a commit under the old lease must fail: {stale:?}"
+    );
+}
+
+/// A commit that waited for its locks must not judge a lease by an old clock.
+#[tokio::test]
+async fn the_server_clock_is_read_after_the_last_lock() {
+    const TTL_MS: u64 = 60_000;
+    let Some((_, pool)) = fixture().await else {
+        return;
+    };
+    let store = patient_store().await;
+    let leases = table(LEASES);
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(lock_id(LEASES, Some(HOT)))
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let waiting = {
+        let (shared, target) = (Arc::clone(&store), leases.clone());
+        tokio::spawn(async move {
+            let mut lease = TableBatch::builder();
+            let ttl = EntryExpiry::AfterMs(NonZeroU64::new(TTL_MS).unwrap());
+            lease.put_expiring(tkey(HOT), Bytes::new(), ttl);
+            shared
+                .commit_table_batch(&target, &lease.build().unwrap())
+                .await
+        })
+    };
+    advisory_waiters(&pool, 1).await;
+    sleep(Duration::from_millis(100)).await;
+    let released_at: i64 =
+        sqlx::query_scalar("SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+    holder.rollback().await.unwrap();
+    waiting.await.unwrap().unwrap();
+
+    let row = store.get_entry(&leases, &tkey(HOT)).await.unwrap().unwrap();
+    let committed_at = row.expires_at.unwrap().as_raw() - TTL_MS;
+    assert!(
+        committed_at >= u64::try_from(released_at).unwrap(),
+        "the clock read {committed_at}, before the lock was released at {released_at}"
+    );
 }

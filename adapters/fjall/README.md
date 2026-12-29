@@ -183,6 +183,13 @@ clearing a table cannot make an old revision valid again. Every read uses one
 database snapshot. An index entry that disagrees with its row returns
 `FjallError::CorruptValue`; it is never skipped.
 
+Leases (`EntryExpiry::AfterMs`, `ExpectedEntry::AbsentOrStoreExpired`) use one
+clock reading per commit, taken inside the writer transaction. The default is the
+system clock in UNIX milliseconds, held at its latest reading while the system
+clock is set back. That hold ends when the store closes, so a device whose clock
+is wrong after a restart can extend or cut short a stored lease.
+`FjallStore::builder(path).with_clock(clock)` replaces it.
+
 Table IDs permit 1–4,096 bytes and row keys 1–1,024 bytes. A row's key and value
 together may not exceed 16 MiB (`MAX_TABLE_SCAN_BYTES`). `DeleteRange` and rebuild
 clears hold the affected keys in memory until commit, so remove very large tables

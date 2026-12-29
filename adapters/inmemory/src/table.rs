@@ -17,7 +17,7 @@ use mnesis_store::table::{
     AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, ExpiredCursor, ExpiredPage,
     ExpiryTick, MAX_TABLE_SCAN_BYTES, ScanLimit, ScopedTableBatch, StateTableStore, TableBatch,
     TableBatchesError, TableEntry, TableError, TableKey, TableMutation, TablePage, TableRange,
-    TableRejection, check_all, validate_table_id,
+    TableRejection, check_all_at, validate_table_id,
 };
 
 use crate::{InMemoryAllPos, InMemoryCheckpointStore, InMemoryStore, InMemoryStoreError};
@@ -168,13 +168,14 @@ fn check_size(mutation: &TableMutation) -> Result<(), TableRejection> {
 }
 
 /// Run every check against `table` (the pre-batch state) and assign revisions
-/// after `last`, changing nothing.
+/// after `last`, changing nothing. `store_now` is the commit's one clock reading.
 fn stage<'a>(
     table: Option<&Table>,
     last: u64,
+    store_now: ExpiryTick,
     batch: &'a TableBatch,
 ) -> Result<Staged<'a>, TableRejection> {
-    check_all(batch.conditions(), |key| {
+    check_all_at(batch.conditions(), store_now, |key| {
         Ok::<_, TableRejection>(table.and_then(|t| t.rows.get(key)).map(TableEntry::head))
     })?;
     batch.mutations().iter().try_for_each(check_size)?;
@@ -185,11 +186,7 @@ fn stage<'a>(
         .iter()
         .map(|mutation| {
             Ok(match mutation {
-                TableMutation::Put {
-                    key,
-                    value,
-                    expires_at,
-                } => {
+                TableMutation::Put { key, value, expiry } => {
                     let next = revision
                         .checked_add(1)
                         .and_then(NonZeroU64::new)
@@ -198,7 +195,7 @@ fn stage<'a>(
                     Step::Put(TableEntry {
                         key: key.clone(),
                         revision: next,
-                        expires_at: *expires_at,
+                        expires_at: expiry.map(|e| e.resolve(store_now)).transpose()?,
                         value: value.clone(),
                     })
                 }
@@ -292,7 +289,8 @@ impl StateTableStore for InMemoryStore {
     ) -> Result<CommittedBatch, TableError<Self::Error>> {
         let id = table_id(table)?;
         let mut guard = self.tables.lock().await;
-        let staged = stage(guard.tables.get(id), guard.revision, batch)?;
+        let store_now = self.clock.now_tick();
+        let staged = stage(guard.tables.get(id), guard.revision, store_now, batch)?;
         Ok(guard.publish(id, staged))
     }
 
@@ -302,13 +300,17 @@ impl StateTableStore for InMemoryStore {
     ) -> Result<Vec<CommittedBatch>, BatchesError> {
         distinct(tables.iter().map(|scoped| scoped.table))?;
         let mut guard = self.tables.lock().await;
-        guard.commit_scoped(&HashSet::new(), tables)
+        guard.commit_scoped(&HashSet::new(), tables, self.clock.now_tick())
     }
 
     /// One lock covers every table, so no batch is ever large enough to
     /// coarsen it.
     fn point_lock_keys(&self) -> Option<NonZeroUsize> {
         Some(NonZeroUsize::MAX)
+    }
+
+    fn current_store_tick(&self) -> Option<ExpiryTick> {
+        Some(self.clock.now_tick())
     }
 }
 
@@ -353,6 +355,7 @@ impl Tables {
         &mut self,
         cleared: &HashSet<&StreamKey>,
         batches: &[ScopedTableBatch<'_>],
+        store_now: ExpiryTick,
     ) -> Result<Vec<CommittedBatch>, BatchesError> {
         let mut revision = self.revision;
         let mut staged = Vec::with_capacity(batches.len());
@@ -362,7 +365,7 @@ impl Tables {
                 .tables
                 .get(id)
                 .filter(|_| !cleared.contains(scoped.table));
-            let batch = stage(current, revision, scoped.batch)
+            let batch = stage(current, revision, store_now, scoped.batch)
                 .map_err(|rejection| table_rejected(scoped.table, rejection))?;
             revision = batch.revision;
             staged.push((id, batch));
@@ -394,7 +397,7 @@ impl InMemoryStore {
         // always checkpoints, then tables.
         let commit_tables = async {
             let mut guard = self.tables.lock().await;
-            guard.commit_scoped(&cleared, tables)?;
+            guard.commit_scoped(&cleared, tables, self.clock.now_tick())?;
             drop(guard);
             Ok::<_, AtomicError>(())
         };

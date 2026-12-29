@@ -87,6 +87,13 @@ rejected batch changes nothing and names every failed precondition
 missing row or one whose expiry is at or before `tick`, the same boundary
 `scan_expired_entries` and `TableEntry::is_expired_at` use.
 
+That tick is the caller's. For a lease that must not depend on the writers'
+clocks, put it with `put_expiring(key, value, EntryExpiry::AfterMs(ttl))` and
+claim it with `ExpectedEntry::AbsentOrStoreExpired`. Each commit then reads the
+store's clock once, in UNIX milliseconds, after it has excluded other writers.
+Embedded adapters read a `ClockSource`; a `ManualClock` expires leases in a test
+without waiting. A row that only a precondition names is never written.
+
 `commit_table_batches` commits batches for several tables atomically and returns
 one result per table. `point_lock_keys` is the largest number of distinct keys
 one batch can name before the adapter locks more than those keys.

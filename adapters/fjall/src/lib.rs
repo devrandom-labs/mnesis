@@ -69,6 +69,7 @@ mod blocking;
 mod builder;
 #[cfg(feature = "projection")]
 mod checkpoint;
+mod clock;
 mod durability;
 mod error;
 #[cfg(feature = "export")]

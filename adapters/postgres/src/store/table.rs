@@ -4,6 +4,10 @@
 //! batch locks the names it touches before its first read. `READ COMMITTED`
 //! then gives each later statement a view that includes the previous holder.
 //!
+//! A key the batch changes is locked exclusively. A key it only checks is locked
+//! shared, so commits guarded by one row run together, and still exclude any
+//! commit that would change or create that row.
+//!
 //! Rows name their table by its number in `mnesis.keys`. A number is assigned by
 //! the table's first put, so a table without one is empty.
 
@@ -18,7 +22,7 @@ use mnesis_store::table::{
     CommittedBatch, EntryHead, ExpiredCursor, ExpiredPage, ExpiryTick, KeyCondition,
     MAX_TABLE_SCAN_BYTES, ScanLimit, ScopedTableBatch, StateTableStore, TableBatch,
     TableBatchesError, TableEntry, TableError, TableKey, TableMutation, TablePage, TableRange,
-    TableRejection, check_all, validate_table_id,
+    TableRejection, check_all_at, validate_table_id,
 };
 use sqlx::error::DatabaseError;
 use sqlx::{PgConnection, Postgres, QueryBuilder, Transaction};
@@ -36,6 +40,16 @@ mod projection;
 /// delete, takes a whole-table advisory lock. One batch therefore cannot exhaust
 /// the server's shared lock table.
 pub const WHOLE_TABLE_LOCK_ABOVE_KEYS: usize = 64;
+
+/// Separates these locks from every other use of BLAKE3. Two adapters exclude
+/// each other only if they derive the same lock ids, so changing this, or the
+/// input layout in [`lock_id`], needs every old writer stopped first. Version
+/// 0.8.4 derives other ids on the same schema; [`Locks::acquire`] takes those too.
+const LOCK_CONTEXT: &str = "mnesis.state_entries.lock.v1";
+
+/// The most key and value bytes one statement writes, unless a single row is
+/// larger. A longer run of puts takes several statements.
+const PUT_STATEMENT_BYTES: usize = MAX_TABLE_SCAN_BYTES;
 
 /// `nextval` reached the end of a sequence that does not cycle.
 const SEQUENCE_LIMIT_EXCEEDED: &str = "2200H";
@@ -225,22 +239,37 @@ fn push_range(query: &mut QueryBuilder<Postgres>, range: &TableRange) {
 // Locks
 // ---------------------------------------------------------------------------
 
-/// Advisory locks for one transaction, as parallel columns. A row without a key
-/// names its whole table.
+/// A table, or one of its keys.
+type LockName<'a> = (&'a [u8], Option<&'a [u8]>);
+
+/// Advisory locks for one transaction: whether each name is locked exclusively.
 #[derive(Default)]
-struct Locks<'a> {
-    tables: Vec<&'a [u8]>,
-    keys: Vec<Option<&'a [u8]>>,
-    exclusive: Vec<bool>,
+struct Locks<'a>(BTreeMap<LockName<'a>, bool>);
+
+/// The lock of a whole table, or of one of its keys. A hash collision only makes
+/// unrelated names wait for each other.
+fn lock_id(table: &[u8], key: Option<&[u8]>) -> Result<i64, PostgresError> {
+    let mut hasher = blake3::Hasher::new_derive_key(LOCK_CONTEXT);
+    hasher.update(&[u8::from(key.is_some())]);
+    for part in [Some(table), key].into_iter().flatten() {
+        let len = u32::try_from(part.len()).map_err(|source| PostgresError::SizeOverflow {
+            source: Some(source),
+        })?;
+        hasher.update(&len.to_le_bytes()).update(part);
+    }
+    let mut id = [0; 8];
+    hasher.finalize_xof().fill(&mut id);
+    Ok(i64::from_le_bytes(id))
 }
 
-/// The keys a batch can lock one by one, or `None` when it needs the table.
-fn point_keys(batch: &TableBatch) -> Option<BTreeSet<&TableKey>> {
-    let mut keys: BTreeSet<_> = batch.conditions().iter().map(|c| &c.key).collect();
+/// The keys a batch can lock one by one, each with whether the batch changes it,
+/// or `None` when it needs the table.
+fn point_keys(batch: &TableBatch) -> Option<BTreeMap<&TableKey, bool>> {
+    let mut keys: BTreeMap<_, _> = batch.conditions().iter().map(|c| (&c.key, false)).collect();
     for mutation in batch.mutations() {
         match mutation {
             TableMutation::Put { key, .. } | TableMutation::Delete { key } => {
-                keys.insert(key);
+                keys.insert(key, true);
             }
             TableMutation::DeleteRange { .. } => return None,
         }
@@ -249,53 +278,83 @@ fn point_keys(batch: &TableBatch) -> Option<BTreeSet<&TableKey>> {
 }
 
 impl<'a> Locks<'a> {
-    fn push(&mut self, table: Target<'a>, key: Option<&'a [u8]>, exclusive: bool) {
-        self.tables.push(table.id);
-        self.keys.push(key);
-        self.exclusive.push(exclusive);
+    fn add(&mut self, table: Target<'a>, key: Option<&'a TableKey>, exclusive: bool) {
+        *self
+            .0
+            .entry((table.id, key.map(TableKey::as_bytes)))
+            .or_insert(exclusive) |= exclusive;
     }
 
     fn whole_table(&mut self, table: Target<'a>) {
-        self.push(table, None, true);
+        self.add(table, None, true);
     }
 
     fn batch(&mut self, table: Target<'a>, batch: &'a TableBatch) {
         let Some(keys) = point_keys(batch) else {
             return self.whole_table(table);
         };
-        self.push(table, None, false);
-        for key in keys {
-            self.push(table, Some(key.as_bytes()), true);
+        self.add(table, None, false);
+        for (key, changed) in keys {
+            self.add(table, Some(key), changed);
         }
     }
 
-    /// Take every lock in one statement, ordered by lock id across all tables,
-    /// so transactions with overlapping targets cannot deadlock on them. A hash
-    /// collision only makes unrelated names wait for each other.
-    async fn acquire(self, conn: &mut PgConnection) -> Result<(), PostgresError> {
-        sqlx::query(
-            "SELECT CASE WHEN exclusive \
+    /// Take every lock in one statement, then read the server clock.
+    ///
+    /// Each name has two ids: this version's, and the one 0.8.4 takes on the
+    /// same schema, which only the server can compute. Holding both excludes
+    /// writers of either version. Both versions take ids in ascending order, so
+    /// transactions with overlapping targets cannot deadlock on them; an id that
+    /// occurs twice is taken once, exclusively if either use needs that.
+    ///
+    /// The count consumes every lock row before its result row exists, so the
+    /// clock is read once the last lock is held. Rows must be read by a later
+    /// statement: this one's snapshot predates the wait.
+    async fn acquire(self, conn: &mut PgConnection) -> Result<ExpiryTick, PostgresError> {
+        let ids = self
+            .0
+            .keys()
+            .map(|(table, key)| lock_id(table, *key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (names, exclusive): (Vec<LockName<'_>>, Vec<bool>) = self.0.into_iter().unzip();
+        let (tables, keys): (Vec<&[u8]>, Vec<Option<&[u8]>>) = names.into_iter().unzip();
+        let (_held, now_ms): (i64, i64) = sqlx::query_as(
+            "WITH held AS MATERIALIZED (SELECT CASE WHEN exclusive \
                  THEN pg_catalog.pg_advisory_xact_lock(lock_id) \
                  ELSE pg_catalog.pg_advisory_xact_lock_shared(lock_id) END \
-             FROM (SELECT lock_id, pg_catalog.bool_or(exclusive) AS exclusive \
-                 FROM (SELECT CASE WHEN key_bytes IS NULL \
-                         THEN pg_catalog.hash_record_extended(ROW(table_bytes), 727) \
-                         ELSE pg_catalog.hash_record_extended(ROW(table_bytes, key_bytes), 719) \
-                     END AS lock_id, exclusive \
-                     FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.bytea[]), \
-                         pg_catalog.unnest($2::pg_catalog.bytea[]), \
-                         pg_catalog.unnest($3::pg_catalog.bool[])) \
-                         AS raw(table_bytes, key_bytes, exclusive)) hashed \
-                 GROUP BY lock_id ORDER BY lock_id ASC) ordered",
+             FROM (SELECT ids.lock_id, pg_catalog.bool_or(names.exclusive) AS exclusive \
+                 FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.int8[]), \
+                     pg_catalog.unnest($2::pg_catalog.bytea[]), \
+                     pg_catalog.unnest($3::pg_catalog.bytea[]), \
+                     pg_catalog.unnest($4::pg_catalog.bool[])) \
+                     AS names(current_id, table_bytes, key_bytes, exclusive) \
+                 CROSS JOIN LATERAL (VALUES (names.current_id), \
+                     (CASE WHEN names.key_bytes IS NULL \
+                         THEN pg_catalog.hash_record_extended(ROW(names.table_bytes), 727) \
+                         ELSE pg_catalog.hash_record_extended( \
+                             ROW(names.table_bytes, names.key_bytes), 719) END)) AS ids(lock_id) \
+                 GROUP BY ids.lock_id ORDER BY ids.lock_id ASC) ordered) \
+             SELECT pg_catalog.count(*), (EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()) \
+                 OPERATOR(pg_catalog.*) 1000)::pg_catalog.int8 FROM held",
         )
-        .bind(self.tables)
-        .bind(self.keys)
-        .bind(self.exclusive)
-        .execute(conn)
+        .bind(ids)
+        .bind(tables)
+        .bind(keys)
+        .bind(exclusive)
+        .fetch_one(conn)
         .await
         .map_err(PostgresError::Sqlx)?;
-        Ok(())
+        u64::try_from(now_ms)
+            .map(ExpiryTick::from_raw)
+            .map_err(PostgresError::ServerClock)
     }
+}
+
+/// The server clock, for a transaction that had to wait again after
+/// [`Locks::acquire`].
+#[cfg(feature = "projection")]
+async fn server_clock(conn: &mut PgConnection) -> Result<ExpiryTick, PostgresError> {
+    Locks::default().acquire(conn).await
 }
 
 // ---------------------------------------------------------------------------
@@ -334,41 +393,104 @@ async fn check_conditions(
     conn: &mut PgConnection,
     table: Target<'_>,
     found: Option<i64>,
+    store_now: ExpiryTick,
     conditions: &[KeyCondition],
 ) -> Result<(), BatchError> {
     let current = match found {
         Some(number) if !conditions.is_empty() => heads(conn, table, number, conditions).await?,
         _ => HashMap::new(),
     };
-    check_all(conditions, |key| Ok(current.get(key.as_bytes()).copied()))
+    check_all_at(conditions, store_now, |key| {
+        Ok(current.get(key.as_bytes()).copied())
+    })
 }
 
-async fn put(
-    conn: &mut PgConnection,
-    number: i64,
-    key: &TableKey,
-    value: &Bytes,
-    expires_at: Option<ExpiryTick>,
-) -> Result<i64, BatchError> {
-    let written: Result<i64, sqlx::Error> = sqlx::query_scalar(
-        "INSERT INTO mnesis.state_entries (table_id, entry_key, revision, expires_at, value) \
-         VALUES ($1, $2, pg_catalog.nextval('mnesis.state_revision_seq'::pg_catalog.regclass), \
-         $3::pg_catalog.text::pg_catalog.numeric, $4) \
-         ON CONFLICT (table_id, entry_key) DO UPDATE SET revision = EXCLUDED.revision, \
-         expires_at = EXCLUDED.expires_at, value = EXCLUDED.value RETURNING revision",
-    )
-    .bind(number)
-    .bind(key.as_bytes())
-    .bind(expires_at.map(|tick| tick.as_raw().to_string()))
-    .bind(value.as_ref())
-    .fetch_one(conn)
-    .await;
-    match written {
-        Ok(stored) => Ok(stored),
-        Err(source) if is_sequence_exhausted(&source) => {
-            Err(TableRejection::RevisionOverflow.into())
+/// Reject a batch whose expiries this clock reading cannot represent. Sequence
+/// values are not rolled back, so this must pass before the first is taken.
+fn check_expiries(batch: &TableBatch, store_now: ExpiryTick) -> Result<(), TableRejection> {
+    batch
+        .mutations()
+        .iter()
+        .filter_map(|mutation| match mutation {
+            TableMutation::Put { expiry, .. } => *expiry,
+            TableMutation::Delete { .. } | TableMutation::DeleteRange { .. } => None,
+        })
+        .try_for_each(|expiry| expiry.resolve(store_now).map(drop))
+}
+
+/// Consecutive puts, as the parallel columns of one statement.
+#[derive(Default)]
+struct Puts<'a> {
+    keys: Vec<&'a [u8]>,
+    values: Vec<&'a [u8]>,
+    expiries: Vec<Option<String>>,
+    bytes: usize,
+}
+
+impl<'a> Puts<'a> {
+    /// Whether a row of this size still belongs in the statement.
+    fn fits(&self, row_bytes: usize) -> bool {
+        self.bytes
+            .checked_add(row_bytes)
+            .is_some_and(|bytes| bytes <= PUT_STATEMENT_BYTES)
+    }
+
+    fn push(
+        &mut self,
+        key: &'a TableKey,
+        value: &'a Bytes,
+        expires_at: Option<ExpiryTick>,
+        row_bytes: usize,
+    ) -> Result<(), PostgresError> {
+        self.bytes = self
+            .bytes
+            .checked_add(row_bytes)
+            .ok_or(PostgresError::SizeOverflow { source: None })?;
+        self.keys.push(key.as_bytes());
+        self.values.push(value.as_ref());
+        self.expiries
+            .push(expires_at.map(|tick| tick.as_raw().to_string()));
+        Ok(())
+    }
+
+    /// Write the rows and return the last revision assigned.
+    ///
+    /// Every put takes a revision, in order, but one statement cannot update a
+    /// row twice, so only the last put of each key is written.
+    async fn write(self, conn: &mut PgConnection, number: i64) -> Result<i64, BatchError> {
+        let written: Result<(Option<i64>, bool), sqlx::Error> = sqlx::query_as(
+            "WITH numbered AS MATERIALIZED (SELECT entry_key, expires_at, value, ordinal, \
+                 pg_catalog.nextval('mnesis.state_revision_seq'::pg_catalog.regclass) AS revision \
+                 FROM ROWS FROM (pg_catalog.unnest($2::pg_catalog.bytea[]), \
+                     pg_catalog.unnest($3::pg_catalog.text[]), \
+                     pg_catalog.unnest($4::pg_catalog.bytea[])) WITH ORDINALITY \
+                     AS puts(entry_key, expires_at, value, ordinal)), \
+             latest AS (SELECT DISTINCT ON (entry_key) entry_key, revision, expires_at, value \
+                 FROM numbered ORDER BY entry_key, ordinal DESC), \
+             written AS (INSERT INTO mnesis.state_entries \
+                 (table_id, entry_key, revision, expires_at, value) \
+                 SELECT $1, entry_key, revision, expires_at::pg_catalog.numeric, value FROM latest \
+                 ON CONFLICT (table_id, entry_key) DO UPDATE SET revision = EXCLUDED.revision, \
+                 expires_at = EXCLUDED.expires_at, value = EXCLUDED.value RETURNING revision) \
+             SELECT (SELECT pg_catalog.max(revision) FROM numbered), \
+                 (SELECT pg_catalog.count(*) FROM written) OPERATOR(pg_catalog.=) \
+                 (SELECT pg_catalog.count(*) FROM latest)",
+        )
+        .bind(number)
+        .bind(self.keys)
+        .bind(self.expiries)
+        .bind(self.values)
+        .fetch_one(conn)
+        .await;
+        match written {
+            Ok((Some(last), true)) => Ok(last),
+            // The server suppressed a row, so the batch is not what was asked.
+            Ok(_) => Err(PostgresError::Sqlx(sqlx::Error::RowNotFound).into()),
+            Err(source) if is_sequence_exhausted(&source) => {
+                Err(TableRejection::RevisionOverflow.into())
+            }
+            Err(source) => Err(PostgresError::Sqlx(source).into()),
         }
-        Err(source) => Err(PostgresError::Sqlx(source).into()),
     }
 }
 
@@ -382,14 +504,14 @@ fn is_sequence_exhausted(error: &sqlx::Error) -> bool {
 async fn delete(
     conn: &mut PgConnection,
     number: i64,
-    key: &TableKey,
+    keys: Vec<&[u8]>,
 ) -> Result<u64, PostgresError> {
     sqlx::query(
         "DELETE FROM mnesis.state_entries WHERE table_id OPERATOR(pg_catalog.=) $1 \
-         AND entry_key OPERATOR(pg_catalog.=) $2",
+         AND entry_key OPERATOR(pg_catalog.=) ANY ($2)",
     )
     .bind(number)
-    .bind(key.as_bytes())
+    .bind(keys)
     .execute(conn)
     .await
     .map(|done| done.rows_affected())
@@ -429,29 +551,69 @@ const UNCHANGED: CommittedBatch = CommittedBatch {
     last_revision: None,
 };
 
+/// Mutations that one statement can apply without changing what they mean.
+enum Step<'a> {
+    Puts(Puts<'a>),
+    Deletes(Vec<&'a [u8]>),
+    DeleteRange(&'a TableRange),
+}
+
+/// Merge neighbouring puts, and neighbouring deletes. Every mutation keeps its
+/// place relative to those of another kind.
+fn steps(batch: &TableBatch, store_now: ExpiryTick) -> Result<Vec<Step<'_>>, BatchError> {
+    let mut steps = Vec::new();
+    for mutation in batch.mutations() {
+        match mutation {
+            TableMutation::Put { key, value, expiry } => {
+                let expires_at = expiry.map(|e| e.resolve(store_now)).transpose()?;
+                let row_bytes = key
+                    .as_bytes()
+                    .len()
+                    .checked_add(value.len())
+                    .ok_or(PostgresError::SizeOverflow { source: None })?;
+                match steps.last_mut() {
+                    Some(Step::Puts(puts)) if puts.fits(row_bytes) => {
+                        puts.push(key, value, expires_at, row_bytes)?;
+                    }
+                    _ => {
+                        let mut puts = Puts::default();
+                        puts.push(key, value, expires_at, row_bytes)?;
+                        steps.push(Step::Puts(puts));
+                    }
+                }
+            }
+            TableMutation::Delete { key } => {
+                if let Some(Step::Deletes(keys)) = steps.last_mut() {
+                    keys.push(key.as_bytes());
+                } else {
+                    steps.push(Step::Deletes(vec![key.as_bytes()]));
+                }
+            }
+            TableMutation::DeleteRange { range } => steps.push(Step::DeleteRange(range)),
+        }
+    }
+    Ok(steps)
+}
+
 /// Run the mutations in order, once every precondition holds. After an error the
 /// caller must drop the transaction, which undoes the steps already taken.
 async fn mutate(
     conn: &mut PgConnection,
     table: Target<'_>,
     number: i64,
+    store_now: ExpiryTick,
     batch: &TableBatch,
 ) -> Result<CommittedBatch, BatchError> {
     let mut deleted_entries = 0_u64;
     let mut last_revision = None;
-    for mutation in batch.mutations() {
-        let removed = match mutation {
-            TableMutation::Put {
-                key,
-                value,
-                expires_at,
-            } => {
-                let stored = put(conn, number, key, value, *expires_at).await?;
-                last_revision = Some(table.revision(stored)?);
+    for step in steps(batch, store_now)? {
+        let removed = match step {
+            Step::Puts(puts) => {
+                last_revision = Some(table.revision(puts.write(conn, number).await?)?);
                 continue;
             }
-            TableMutation::Delete { key } => delete(conn, number, key).await?,
-            TableMutation::DeleteRange { range } => delete_range(conn, number, range).await?,
+            Step::Deletes(keys) => delete(conn, number, keys).await?,
+            Step::DeleteRange(range) => delete_range(conn, number, range).await?,
         };
         deleted_entries = deleted_entries
             .checked_add(removed)
@@ -513,9 +675,11 @@ struct Numbers<'a> {
 }
 
 impl<'a> Numbers<'a> {
-    /// Check every batch's conditions before any of them mutates.
+    /// Check every batch's conditions, then its expiries, before any of them
+    /// mutates or takes a sequence value.
     async fn resolve(
         conn: &mut PgConnection,
+        store_now: ExpiryTick,
         targets: &[Target<'a>],
         tables: &[ScopedTableBatch<'a>],
     ) -> Result<Self, BatchesError> {
@@ -524,7 +688,7 @@ impl<'a> Numbers<'a> {
             let found = read_key(conn, target.id)
                 .await
                 .map_err(TableBatchesError::from_store)?;
-            check_conditions(conn, *target, found, scoped.batch.conditions())
+            check_conditions(conn, *target, found, store_now, scoped.batch.conditions())
                 .await
                 .map_err(|error| table_error(scoped.table, error))?;
             if let Some(number) = found {
@@ -532,6 +696,10 @@ impl<'a> Numbers<'a> {
             } else if has_put(scoped.batch) {
                 numbers.missing.insert(target.id);
             }
+        }
+        for scoped in tables {
+            check_expiries(scoped.batch, store_now)
+                .map_err(|rejection| table_error(scoped.table, rejection.into()))?;
         }
         Ok(numbers)
     }
@@ -548,13 +716,14 @@ impl<'a> Numbers<'a> {
     async fn mutate(
         &self,
         conn: &mut PgConnection,
+        store_now: ExpiryTick,
         targets: &[Target<'a>],
         tables: &[ScopedTableBatch<'a>],
     ) -> Result<Vec<CommittedBatch>, BatchesError> {
         let mut committed = Vec::with_capacity(tables.len());
         for (target, scoped) in targets.iter().zip(tables) {
             let result = match self.known.get(target.id) {
-                Some(number) => mutate(conn, *target, *number, scoped.batch)
+                Some(number) => mutate(conn, *target, *number, store_now, scoped.batch)
                     .await
                     .map_err(|error| table_error(scoped.table, error))?,
                 None => UNCHANGED,
@@ -603,18 +772,20 @@ impl PostgresStore {
     }
 
     /// Begin a table write. The locks come first: a statement before them could
-    /// read rows that the previous holder is still changing.
+    /// read rows that the previous holder is still changing. The tick is the
+    /// server clock once every one of `locks` was held; a commit that then waits
+    /// for another lock must read the clock again.
     async fn begin_locked(
         &self,
         locks: Locks<'_>,
-    ) -> Result<Transaction<'static, Postgres>, PostgresError> {
+    ) -> Result<(Transaction<'static, Postgres>, ExpiryTick), PostgresError> {
         let mut tx = self
             .pool()
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE")
             .await
             .map_err(PostgresError::Sqlx)?;
-        locks.acquire(&mut tx).await?;
-        Ok(tx)
+        let store_now = locks.acquire(&mut tx).await?;
+        Ok((tx, store_now))
     }
 
     /// Run a started page query, and report whether more rows match.
@@ -752,14 +923,15 @@ impl StateTableStore for PostgresStore {
         self.check_entry_sizes(batch)?;
         let mut locks = Locks::default();
         locks.batch(target, batch);
-        let mut tx = self
+        let (mut tx, store_now) = self
             .begin_locked(locks)
             .await
             .map_err(TableError::from_store)?;
         let found = read_key(&mut tx, target.id)
             .await
             .map_err(TableError::from_store)?;
-        check_conditions(&mut tx, target, found, batch.conditions()).await?;
+        check_conditions(&mut tx, target, found, store_now, batch.conditions()).await?;
+        check_expiries(batch, store_now)?;
         let assigned = match found {
             None if has_put(batch) => Some(
                 create_key(&mut tx, target.id)
@@ -769,7 +941,7 @@ impl StateTableStore for PostgresStore {
             known => known,
         };
         let committed = match assigned {
-            Some(number) => mutate(&mut tx, target, number, batch).await?,
+            Some(number) => mutate(&mut tx, target, number, store_now, batch).await?,
             None => UNCHANGED,
         };
         durability::commit(tx)
@@ -790,16 +962,16 @@ impl StateTableStore for PostgresStore {
             return Ok(Vec::new());
         }
         let targets = self.check_batches(tables)?;
-        let mut tx = self
+        let (mut tx, store_now) = self
             .begin_locked(locks(&[], &targets, tables))
             .await
             .map_err(TableBatchesError::from_store)?;
-        let mut numbers = Numbers::resolve(&mut tx, &targets, tables).await?;
+        let mut numbers = Numbers::resolve(&mut tx, store_now, &targets, tables).await?;
         numbers
             .create_missing(&mut tx)
             .await
             .map_err(TableBatchesError::from_store)?;
-        let committed = numbers.mutate(&mut tx, &targets, tables).await?;
+        let committed = numbers.mutate(&mut tx, store_now, &targets, tables).await?;
         durability::commit(tx)
             .await
             .map_err(TableBatchesError::from_store)?;
@@ -809,5 +981,128 @@ impl StateTableStore for PostgresStore {
     /// [`WHOLE_TABLE_LOCK_ABOVE_KEYS`].
     fn point_lock_keys(&self) -> Option<NonZeroUsize> {
         NonZeroUsize::new(WHOLE_TABLE_LOCK_ABOVE_KEYS)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test code")]
+mod tests {
+    use mnesis_store::table::{ExpectedEntry, TableBatchBuilder};
+
+    use super::*;
+
+    /// Running adapters exclude each other through these ids, so a change here
+    /// must not pass unnoticed. Computed with `b3sum --derive-key`. The last two
+    /// names hold the same bytes, split differently between table and key.
+    #[test]
+    fn lock_ids_are_fixed() {
+        let id = |table: &[u8], key: Option<&[u8]>| lock_id(table, key).unwrap();
+        assert_eq!(id(b"leases", None), -1_618_691_713_229_798_014);
+        assert_eq!(id(b"leases", Some(b"shard-1")), -3_332_650_267_287_181_326);
+        assert_eq!(id(b"leasess", Some(b"hard-1")), 3_015_365_806_971_797_044);
+    }
+
+    /// Neighbours merge, a different kind of mutation separates, and a run of
+    /// puts splits at the statement size without losing or reordering a row.
+    #[test]
+    fn steps_merge_neighbours_and_split_large_puts() {
+        let key = |raw: &[u8]| TableKey::try_from_slice(raw).unwrap();
+        let shape = |build: &TableBatchBuilder| -> Vec<(char, Vec<Vec<u8>>)> {
+            let batch = build.clone().build().unwrap();
+            steps(&batch, ExpiryTick::from_raw(0))
+                .unwrap()
+                .into_iter()
+                .map(|step| match step {
+                    Step::Puts(puts) => ('p', puts.keys),
+                    Step::Deletes(keys) => ('d', keys),
+                    Step::DeleteRange(_) => ('r', Vec::new()),
+                })
+                .map(|(kind, keys)| (kind, keys.into_iter().map(<[u8]>::to_vec).collect()))
+                .collect()
+        };
+        let named = |kind, keys: &[&[u8]]| (kind, keys.iter().map(|k| k.to_vec()).collect());
+
+        let mut mixed = TableBatch::builder();
+        mixed
+            .put(key(b"b"), Bytes::new(), None)
+            .put(key(b"a"), Bytes::new(), None)
+            .put(key(b"b"), Bytes::new(), None)
+            .delete(key(b"a"))
+            .delete(key(b"a"))
+            .delete_range(TableRange::all())
+            .delete(key(b"c"))
+            .put(key(b"c"), Bytes::new(), None);
+        assert_eq!(
+            shape(&mixed),
+            [
+                named('p', &[b"b", b"a", b"b"]),
+                named('d', &[b"a", b"a"]),
+                named('r', &[]),
+                named('d', &[b"c"]),
+                named('p', &[b"c"]),
+            ]
+        );
+
+        // One key byte each: the first two rows fill a statement exactly.
+        let half = |extra: usize| Bytes::from(vec![0; PUT_STATEMENT_BYTES / 2 - 1 + extra]);
+        let mut exact = TableBatch::builder();
+        exact
+            .put(key(b"1"), half(0), None)
+            .put(key(b"2"), half(0), None)
+            .put(key(b"3"), Bytes::new(), None);
+        assert_eq!(
+            shape(&exact),
+            [named('p', &[b"1", b"2"]), named('p', &[b"3"])]
+        );
+        let mut over = TableBatch::builder();
+        over.put(key(b"1"), half(0), None)
+            .put(key(b"2"), half(1), None);
+        assert_eq!(shape(&over), [named('p', &[b"1"]), named('p', &[b"2"])]);
+    }
+
+    #[test]
+    fn only_changed_keys_and_whole_tables_lock_exclusively() {
+        let name = StreamKey::from_slice(b"t");
+        let table = Target::new(&name).unwrap();
+        let key = |raw: &[u8]| TableKey::try_from_slice(raw).unwrap();
+        let id = |raw: Option<&[u8]>| (b"t".to_vec(), raw.map(<[u8]>::to_vec));
+        let taken = |build: &TableBatchBuilder| {
+            let batch = build.clone().build().unwrap();
+            let mut locks = Locks::default();
+            locks.batch(table, &batch);
+            locks
+                .0
+                .into_iter()
+                .map(|((locked, raw), exclusive)| {
+                    ((locked.to_vec(), raw.map(<[u8]>::to_vec)), exclusive)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+
+        let mut batch = TableBatch::builder();
+        batch
+            .expect(key(b"checked"), ExpectedEntry::Absent)
+            .expect(key(b"both"), ExpectedEntry::Absent)
+            .put(key(b"both"), Bytes::new(), None)
+            .delete(key(b"changed"));
+        let points = [
+            (id(None), false),
+            (id(Some(b"checked")), false),
+            (id(Some(b"both")), true),
+            (id(Some(b"changed")), true),
+        ];
+        assert_eq!(taken(&batch), BTreeMap::from(points));
+
+        // Three keys are named above, so 61 more reach the limit.
+        for extra in 0_u8..61 {
+            batch.expect(key(&[extra]), ExpectedEntry::Absent);
+        }
+        assert_eq!(taken(&batch).len(), WHOLE_TABLE_LOCK_ABOVE_KEYS + 1);
+        batch.expect(key(&[61]), ExpectedEntry::Absent);
+        assert_eq!(taken(&batch), BTreeMap::from([(id(None), true)]));
+
+        let mut ranged = TableBatch::builder();
+        ranged.delete_range(TableRange::all());
+        assert_eq!(taken(&ranged), BTreeMap::from([(id(None), true)]));
     }
 }

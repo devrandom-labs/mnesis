@@ -383,6 +383,11 @@ deletes a second key for each row touches 128 keys.
 `commit_table_batches` commits batches for several tables in one transaction. It
 takes every lock first, in one global order.
 
+Neighbouring puts of one table's batch are sent as one statement, up to 16 MiB of
+keys and values, and so are neighbouring deletes. A put, a delete and a range
+delete keep their order relative to each other. Each put still takes its own
+revision, also when a later put in the batch replaces it.
+
 ## Atomic writes
 
 The `import` feature implements `AtomicAppend` and the existing blanket importer.
@@ -520,9 +525,15 @@ detection, and controller worker fencing remain outside this adapter.
 ## State tables
 
 `PostgresStore` implements `StateTableStore`: revisioned key/value rows with
-optional expiry, stored beside the event log. The adapter never reads a clock and
-never removes expired rows; sweep them with `scan_expired_entries` and a batch
-of deletes. No feature flag is required.
+optional expiry, stored beside the event log. The adapter never removes expired
+rows; sweep them with `scan_expired_entries` and a batch of deletes. No feature
+flag is required.
+
+`EntryExpiry::AfterMs` and `ExpectedEntry::AbsentOrStoreExpired` use the server's
+`clock_timestamp()` in UNIX milliseconds. Each commit reads it once, after its
+last lock is granted, so writers on different machines agree on when a lease
+ends. The adapter does not hold the reading steady when the server clock is set
+back; a lease then lasts longer by that much.
 
 Migration 8 installs `mnesis.state_entries`, its partial expiry index and
 `mnesis.state_revision_seq`, and migration 9 configures aggressive per-table
@@ -578,13 +589,30 @@ the Btree indexes hold the 8-byte table number instead of the ID.
 
 Each batch takes transaction advisory locks before its first read. A batch
 touching up to 64 distinct keys locks those keys and shares its table with other
-such batches. A batch with more keys, or with a range delete, locks its whole
+such batches. It locks a key it writes exclusively, and a key that only a
+precondition names shared. Commits guarded by the same row, such as a shard
+lease, therefore run together, while a commit that changes or creates that row
+waits for them and they for it. Checking a row never writes or marks it. A batch
+with more keys, or with a range delete, locks its whole
 table. All locks for a transaction are taken in one global order, and missing
 `mnesis.keys` rows are then created in byte order. Batches and atomic projection
 commits therefore cannot deadlock with each other. Hash collisions can make
 unrelated keys wait for each other; they never mix data. These locks protect only
 writers that use the adapter, so do not modify the table with other SQL while
 writers run.
+
+**Rolling upgrade from 0.8.4:** lock ids are now the first eight bytes, little
+endian, of a BLAKE3 hash (`mnesis.state_entries.lock.v1`), not PostgreSQL's own
+record hash. Version 0.8.4 opens the same schema 9, so each commit takes the
+0.8.4 id of every name as well, in the same single statement and ascending order.
+State-table writers of both versions therefore exclude each other and can run
+together during an upgrade. An 0.8.4 writer locks a key it only checks
+exclusively, so it still waits for every commit that checks that key. A commit
+holds two advisory locks per name: up to 130 for a batch of 64 keys.
+
+Concurrent inserts of new rows into one table still allocate MultiXact ids: the
+foreign key to `mnesis.keys` share-locks the table's row there. Replacing an
+existing row and checking a precondition do not.
 
 ### Atomic projection commits
 

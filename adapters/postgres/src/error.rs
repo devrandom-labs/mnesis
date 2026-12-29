@@ -57,6 +57,10 @@ pub enum PostgresError {
     #[error("postgres setting {setting}=off cannot provide the durable write profile")]
     Durability { setting: ErrorId<32> },
 
+    /// The server clock reads before 1970, so it has no state-table expiry tick.
+    #[error("postgres server clock reads before the UNIX epoch")]
+    ServerClock(#[source] std::num::TryFromIntError),
+
     /// A session of the caller's pool leaves a wait unlimited. Apply
     /// [`PostgresSessionLimits`](crate::PostgresSessionLimits) in its
     /// `after_connect`.
@@ -207,6 +211,7 @@ impl StoreError for PostgresError {
             | Self::RowLimit { .. }
             | Self::PoolCapacity { .. }
             | Self::Durability { .. }
+            | Self::ServerClock(_)
             | Self::SessionLimits { .. }
             | Self::CommitUnknown(_)
             | Self::EnvelopeCorrupt { .. }

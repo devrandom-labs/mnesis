@@ -45,6 +45,11 @@ enum Fault {
     TablesOneByOne,
     ExclusiveExpiryBoundary,
     FirstConflictOnly,
+    /// Leases on the store clock never hold.
+    StoreClockRunsAhead,
+    /// The adapter calls `check_all`, which has no clock.
+    StoreClockNeverRead,
+    RewriteCheckedRows,
 }
 
 /// `batch` as an adapter reads it when it takes a row to expire after its tick
@@ -67,14 +72,29 @@ fn with_exclusive_boundary(batch: &TableBatch) -> TableBatch {
     shifted.build().unwrap()
 }
 
+/// `batch` as an adapter reads it whose clock always says `store_now`.
+fn with_store_clock(batch: &TableBatch, store_now: u64) -> TableBatch {
+    let mut fixed = TableBatch::builder();
+    for condition in batch.conditions() {
+        let expected = match condition.expected {
+            ExpectedEntry::AbsentOrStoreExpired => {
+                ExpectedEntry::AbsentOrExpired(ExpiryTick::from_raw(store_now))
+            }
+            other => other,
+        };
+        fixed.expect(condition.key.clone(), expected);
+    }
+    copy_mutations(batch, &mut fixed);
+    fixed.build().unwrap()
+}
+
 fn copy_mutations(batch: &TableBatch, target: &mut TableBatchBuilder) {
     for mutation in batch.mutations() {
         match mutation {
-            TableMutation::Put {
-                key,
-                value,
-                expires_at,
-            } => target.put(key.clone(), Bytes::clone(value), *expires_at),
+            TableMutation::Put { key, value, expiry } => match expiry {
+                Some(at) => target.put_expiring(key.clone(), Bytes::clone(value), *at),
+                None => target.put(key.clone(), Bytes::clone(value), None),
+            },
             TableMutation::Delete { key } => target.delete(key.clone()),
             TableMutation::DeleteRange { range } => target.delete_range(range.clone()),
         };
@@ -368,9 +388,14 @@ impl StateTableStore for BrokenTableStore {
                 .commit_table_batch(table, &with_exclusive_boundary(batch))
                 .await;
         }
+        let misread = match self.fault {
+            Fault::StoreClockRunsAhead => Some(with_store_clock(batch, u64::MAX)),
+            Fault::StoreClockNeverRead => Some(with_store_clock(batch, 0)),
+            _ => None,
+        };
         let mut committed = self
             .inner
-            .commit_table_batch(table, batch)
+            .commit_table_batch(table, misread.as_ref().unwrap_or(batch))
             .await
             .map_err(|error| match (self.fault, error) {
                 (
@@ -400,6 +425,22 @@ impl StateTableStore for BrokenTableStore {
         &self,
         tables: &[ScopedTableBatch<'_>],
     ) -> Result<Vec<CommittedBatch>, TableBatchesError<Self::Error>> {
+        if matches!(self.fault, Fault::RewriteCheckedRows) {
+            let committed = self.inner.commit_table_batches(tables).await?;
+            for scoped in tables {
+                for condition in scoped.batch.conditions() {
+                    let found = self.inner.get_entry(scoped.table, &condition.key).await;
+                    let Some(row) = found.unwrap() else { continue };
+                    let mut touch = TableBatch::builder();
+                    touch.put(row.key, row.value, row.expires_at);
+                    self.inner
+                        .commit_table_batch(scoped.table, &touch.build().unwrap())
+                        .await
+                        .unwrap();
+                }
+            }
+            return Ok(committed);
+        }
         if !matches!(self.fault, Fault::TablesOneByOne) {
             return self.inner.commit_table_batches(tables).await;
         }
@@ -633,6 +674,33 @@ async fn rejects_an_exclusive_expiry_boundary() {
 async fn rejects_a_conflict_that_reports_only_its_first_key() {
     table_conditions::every_failed_precondition_is_reported(&|| async {
         (BrokenTableStore::new(Fault::FirstConflictOnly), ())
+    })
+    .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "a failed precondition must be a conflict")]
+async fn rejects_a_store_clock_that_frees_live_leases() {
+    table_conditions::store_clock_lease_is_held_until_it_expires(&|| async {
+        (BrokenTableStore::new(Fault::StoreClockRunsAhead), ())
+    })
+    .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "every precondition holds")]
+async fn rejects_an_adapter_that_never_reads_a_store_clock() {
+    table_conditions::condition_only_keys_are_never_written(&|| async {
+        (BrokenTableStore::new(Fault::StoreClockNeverRead), ())
+    })
+    .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "must not write the row it checks")]
+async fn rejects_an_adapter_that_rewrites_checked_rows() {
+    table_batches::a_table_only_checked_guards_the_commit_and_stays_unchanged(&|| async {
+        (BrokenTableStore::new(Fault::RewriteCheckedRows), ())
     })
     .await;
 }

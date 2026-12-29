@@ -10,6 +10,7 @@ use mnesis_store::PendingEnvelope;
 use mnesis_store::StreamKey;
 use mnesis_store::error::{AppendError, AppendValidationError};
 use mnesis_store::store::{AllWatermarkStore, RawEventStore};
+use mnesis_store::table::ClockSource;
 use mnesis_store::wake::WakeSource;
 use mnesis_wake::{NotifyError, StreamNotifiers, WakeReg};
 use std::sync::Arc;
@@ -35,6 +36,8 @@ pub struct Storage {
     /// `append` calls `wake(X)`, rousing only the subscribers parked on
     /// `X` rather than every subscriber in the store.
     pub(crate) notifiers: Arc<StreamNotifiers>,
+    /// Read once per state-table commit, inside its writer transaction.
+    pub(crate) clock: Arc<dyn ClockSource>,
 }
 
 impl Storage {

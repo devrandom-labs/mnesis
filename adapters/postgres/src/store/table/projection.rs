@@ -13,7 +13,7 @@ use crate::{PgAllPos, PostgresError, PostgresStore, durability};
 
 use super::super::checkpoint::{Claim, WriteError};
 use super::super::read_key;
-use super::{BatchesError, Numbers, delete_range, distinct, locks};
+use super::{BatchesError, Numbers, delete_range, distinct, locks, server_clock};
 
 type AtomicError = AtomicCheckpointError<PostgresError>;
 
@@ -50,10 +50,8 @@ impl AtomicProjectionStore<PgAllPos> for PostgresStore {
         let cleared = distinct(tables_to_clear.iter().copied())?;
         let targets = self.check_batches(tables)?;
 
-        let mut tx = self
-            .begin_locked(locks(&cleared, &targets, tables))
-            .await
-            .map_err(atomic)?;
+        let locks = locks(&cleared, &targets, tables);
+        let (mut tx, _before_claim) = self.begin_locked(locks).await.map_err(atomic)?;
         let mut claim = Claim::acquire(&mut tx, checkpoint_id, checkpoint, self.history()).await?;
         for target in cleared {
             let found = read_key(&mut tx, target.id).await.map_err(atomic)?;
@@ -63,14 +61,17 @@ impl AtomicProjectionStore<PgAllPos> for PostgresStore {
                     .map_err(atomic)?;
             }
         }
-        let mut numbers = Numbers::resolve(&mut tx, &targets, tables).await?;
+        // The claim can wait for the checkpoint row long after the table locks
+        // were taken, so only a reading from here on is the commit's time.
+        let store_now = server_clock(&mut tx).await.map_err(atomic)?;
+        let mut numbers = Numbers::resolve(&mut tx, store_now, &targets, tables).await?;
         let unkeyed = claim.missing_key();
         numbers.missing.extend(unkeyed);
         numbers.create_missing(&mut tx).await.map_err(atomic)?;
         if let Some(number) = unkeyed.and_then(|name| numbers.known.get(name)) {
             claim.assign_key(*number);
         }
-        numbers.mutate(&mut tx, &targets, tables).await?;
+        numbers.mutate(&mut tx, store_now, &targets, tables).await?;
         let revision = claim.save(&mut tx).await?;
         durability::commit(tx).await.map_err(atomic)?;
         Ok(revision)

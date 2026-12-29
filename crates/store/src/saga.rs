@@ -10,6 +10,8 @@
 //!
 //! See `docs/plans/2026-06-18-saga-repository-design.md`.
 
+use alloc::vec::Vec;
+use core::any::TypeId;
 use core::fmt;
 use core::future::Future;
 use core::iter::Chain;
@@ -240,6 +242,16 @@ impl<S: Saga, const N: usize> fmt::Debug for ProjectedIntents<S, N> {
     }
 }
 
+/// A saga save that turned out to have committed, as
+/// [`Repository::recover_reaction`] reports it.
+#[derive(Debug)]
+pub struct CommittedReaction<T> {
+    /// The version of the save's last event.
+    pub version: Version,
+    /// What the save's events project, each with its event's version.
+    pub intents: Vec<(Version, T)>,
+}
+
 /// Outcome of one [`SagaRepository::react_and_save`]/[`dispatch`](SagaRepository::dispatch).
 ///
 /// `#[must_use]`: discarding it drops intents the runtime was meant to dispatch
@@ -248,14 +260,18 @@ impl<S: Saga, const N: usize> fmt::Debug for ProjectedIntents<S, N> {
 pub enum Reaction<S: Saga, P, const N: usize> {
     /// `react` returned `Ok(None)` — routed, no-op, nothing persisted.
     Ignored,
-    /// `react` produced events; they were appended atomically.
+    /// `react` produced events; they were appended atomically, by this call or
+    /// by an earlier one that could not report it (see
+    /// [`SagaRepository::react_and_save`]).
     Reacted {
         /// Version the saga stream advanced to (the last appended event's version).
         version: Version,
         /// The `$all` position the last appended event landed at — the
         /// read-your-writes token for the saga's own stream (#330). Symmetric
-        /// with the aggregate side's [`Execution`](crate::Execution).
-        position: P,
+        /// with the aggregate side's [`Execution`](crate::Execution). `None`
+        /// when an earlier call appended the events: its position was lost with
+        /// its answer, and a stream read does not carry one.
+        position: Option<P>,
         /// Intents projected from the recorded events, in order (`<= one` per event).
         intents: ProjectedIntents<S, N>,
     },
@@ -295,6 +311,15 @@ pub trait SagaRepository<S: Saga>: Repository<S> {
     /// - `Ok(Reaction::Reacted { .. })` — events appended; intents projected.
     /// - `Err(SagaError::React)` — `react` rejected the event; nothing persisted.
     /// - `Err(SagaError::Store)` — load/save failed (use [`SagaError::is_conflict`]).
+    ///
+    /// **Unknown outcomes.** A save can commit although this call returns an
+    /// error or is dropped. The saga then ignores the redelivered trigger, while
+    /// its intents were never handed out. The repository therefore remembers
+    /// such a save. When `react` returns `Ok(None)` for a trigger of the same
+    /// type, and the stream shows those events as committed, this returns them
+    /// once as `Reacted`, with `position: None`. Redeliver to the **same
+    /// repository value**: the memory is lost with it, for example in a
+    /// restart, and `no_std` builds keep none.
     ///
     /// # Errors
     /// See the variants above.
@@ -394,13 +419,31 @@ where
 {
     let before = root.version();
 
-    // React is pure. Ok(None) ⇒ routed but no-op; persist nothing.
+    // `N` is part of the name because it bounds the intents a recovery returns.
+    let trigger = TypeId::of::<([(); N], E)>();
+
+    // React is pure. Ok(None) ⇒ routed but no-op; persist nothing. It is also
+    // what a saga answers when an earlier delivery committed unseen.
     let Some(produced) = root.react::<E, N>(event).map_err(|error| match error {
         mnesis::DecisionError::Kernel(cause) => SagaError::Kernel(cause),
         mnesis::DecisionError::Domain(cause) => SagaError::React(cause),
     })?
     else {
-        return Ok(Reaction::Ignored);
+        let recovered = repo
+            .recover_reaction(root, trigger, S::intent_for)
+            .await
+            .map_err(SagaError::Store)?;
+        return Ok(recovered.map_or(Reaction::Ignored, |committed| {
+            let mut intents = ProjectedIntents::new();
+            for (version, intent) in committed.intents {
+                intents.push(ProjectedIntent::new(root.id().clone(), version, intent));
+            }
+            Reaction::Reacted {
+                version: committed.version,
+                position: None,
+                intents,
+            }
+        }));
     };
 
     // First version this append assigns. Checked pre-save so overflow is
@@ -412,7 +455,10 @@ where
     // `save` with no Vec materialization; `produced` stays alive as the
     // projection source below (intents are minted only after durability).
     // `save` hands back the `$all` position the last event landed at.
-    let position = repo.save(root, &produced).await.map_err(SagaError::Store)?;
+    let position = repo
+        .save_reaction(root, &produced, trigger)
+        .await
+        .map_err(SagaError::Store)?;
 
     // Project intents, each pinned to its event's assigned version.
     // `produced` is non-empty (`react` returned `Some`; `Events` holds
@@ -438,7 +484,7 @@ where
 
     Ok(Reaction::Reacted {
         version: current,
-        position,
+        position: Some(position),
         intents,
     })
 }
