@@ -122,7 +122,7 @@ pub(super) enum WriteError {
 impl From<WriteError> for CheckpointError<PostgresError> {
     fn from(error: WriteError) -> Self {
         match error {
-            WriteError::Store(source) => Self::Store(source),
+            WriteError::Store(source) => Self::from_store(source),
             WriteError::Rejected(rejection) => Self::Rejected(rejection),
         }
     }
@@ -265,19 +265,19 @@ impl CheckpointStore<Vec<u8>, PgAllPos> for PostgresStore {
         write: CheckpointWrite<'_, Vec<u8>, PgAllPos>,
     ) -> Result<NonZeroU64, CheckpointError<PostgresError>> {
         self.check_checkpoint(id, &write)
-            .map_err(CheckpointError::Store)?;
+            .map_err(CheckpointError::from_store)?;
         let mut tx = self
             .pool()
             .begin()
             .await
-            .map_err(|source| CheckpointError::Store(PostgresError::Sqlx(source)))?;
+            .map_err(|source| CheckpointError::from_store(PostgresError::Sqlx(source)))?;
         let revision = Claim::acquire(&mut tx, id, write, self.history())
             .await?
             .save(&mut tx)
             .await?;
         durability::commit(tx)
             .await
-            .map_err(CheckpointError::Store)?;
+            .map_err(CheckpointError::from_store)?;
         Ok(revision)
     }
 }

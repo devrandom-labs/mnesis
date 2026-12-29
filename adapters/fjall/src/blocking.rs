@@ -258,6 +258,19 @@ impl Executor {
         })))
     }
 
+    /// An executor whose worker has stopped, for tests of what callers see then.
+    #[cfg(test)]
+    pub(crate) fn stopped() -> Self {
+        let (sender, _) = mpsc::channel(1);
+        let (cleanup, _) = mpsc::channel(1);
+        let (_, finished) = oneshot::channel();
+        Self(Arc::new(Control {
+            sender,
+            cleanup,
+            finished,
+        }))
+    }
+
     pub(crate) async fn reserve(&self) -> Result<Slot<'_>, FjallError> {
         self.0
             .sender

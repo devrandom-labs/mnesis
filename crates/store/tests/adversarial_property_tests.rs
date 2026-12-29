@@ -75,7 +75,7 @@ use mnesis_store::Repository;
 use mnesis_store::Store;
 use mnesis_store::codec::{Decode, Encode};
 use mnesis_store::envelope::{PendingEnvelope, PersistedEnvelope};
-use mnesis_store::error::StoreError;
+use mnesis_store::error::RepositoryError;
 use mnesis_store::pending_envelope;
 use mnesis_store::store::RawEventStore;
 use mnesis_store::upcasting::EventMorsel;
@@ -102,8 +102,8 @@ fn build_persisted(
         .expect("test fixture envelope")
 }
 
-/// Concrete `StoreError` for tests using `InMemoryStore` + `JsonCodec` + no upcaster.
-type TestStoreError = StoreError<InMemoryStoreError, JsonCodecError, JsonCodecError>;
+/// Concrete `RepositoryError` for tests using `InMemoryStore` + `JsonCodec` + no upcaster.
+type TestStoreError = RepositoryError<InMemoryStoreError, JsonCodecError, JsonCodecError>;
 
 fn label(s: &str) -> ErrorId {
     ErrorId::from_display(&s)
@@ -1444,7 +1444,7 @@ fn attack_version_next_at_max_returns_none() {
 }
 
 // ============================================================================
-// ATTACK 31: StoreError variants preserve information
+// ATTACK 31: RepositoryError variants preserve information
 // ============================================================================
 
 proptest! {
@@ -1467,7 +1467,7 @@ proptest! {
     ) {
         prop_assume!(expected != actual);
 
-        let err: TestStoreError = StoreError::Conflict {
+        let err: TestStoreError = RepositoryError::Conflict {
             stream_id: label("test-stream"),
             expected,
             actual,

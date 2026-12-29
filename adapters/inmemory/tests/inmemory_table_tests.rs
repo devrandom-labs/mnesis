@@ -11,6 +11,7 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use mnesis::Version;
@@ -21,8 +22,10 @@ use mnesis_store::checkpoint::{
 };
 use mnesis_store::state::{Hydrated, SnapshotStore};
 use mnesis_store::table::{
-    AtomicProjectionStore, ExpectedEntry, ExpiryTick, ScanLimit, ScopedTableBatch, StateTableStore,
-    TableBatch, TableEntry, TableError, TableKey, TableRange, TableRejection,
+    AtomicCheckpointError, AtomicProjectionStore, ClockSource, CommittedBatch, EntryExpiry,
+    ExpectedEntry, ExpiryTick, KeyConflict, ManualClock, ScanLimit, ScopedTableBatch,
+    StateTableStore, TableBatch, TableBatchesError, TableEntry, TableError, TableKey, TableRange,
+    TableRejection,
 };
 use proptest::prelude::*;
 
@@ -395,4 +398,178 @@ async fn apply_cas_op(
             Err(TableError::Rejected(TableRejection::Conflict { .. }))
         ));
     }
+}
+
+/// A clock that counts its readings, each one a millisecond after the last.
+#[derive(Debug)]
+struct CountingClock(ManualClock);
+
+impl ClockSource for CountingClock {
+    fn now_tick(&self) -> ExpiryTick {
+        self.0.advance_ms(1)
+    }
+}
+
+const fn ms(raw: u64) -> NonZeroU64 {
+    NonZeroU64::new(raw).unwrap()
+}
+
+/// Take the lease at `key` for `ttl` once the store finds it free.
+fn claim(key: &TableKey, ttl: u64) -> TableBatch {
+    let mut batch = TableBatch::builder();
+    batch
+        .expect(key.clone(), ExpectedEntry::AbsentOrStoreExpired)
+        .put_expiring(key.clone(), Bytes::new(), EntryExpiry::AfterMs(ms(ttl)));
+    batch.build().unwrap()
+}
+
+async fn lease(
+    store: &InMemoryStore,
+    table: &StreamKey,
+    key: &TableKey,
+) -> (NonZeroU64, Option<u64>) {
+    let row = store.get_entry(table, key).await.unwrap().unwrap();
+    (row.revision, row.expires_at.map(ExpiryTick::as_raw))
+}
+
+fn is_live_lease<E>(outcome: &Result<CommittedBatch, TableError<E>>, revision: NonZeroU64) -> bool {
+    matches!(
+        outcome,
+        Err(TableError::Rejected(TableRejection::Conflict {
+            first: KeyConflict {
+                expected: ExpectedEntry::AbsentOrStoreExpired,
+                actual: Some(found),
+                ..
+            },
+            rest,
+        })) if *found == revision && rest.is_empty()
+    )
+}
+
+fn on(clock: &Arc<ManualClock>) -> InMemoryStore {
+    InMemoryStore::new().with_clock(Arc::<ManualClock>::clone(clock))
+}
+
+#[tokio::test]
+async fn a_lease_follows_the_injected_clock_on_every_commit_path() {
+    let clock = Arc::new(ManualClock::new(1_000));
+    let store = on(&clock);
+    let table = StreamKey::from_slice(b"leases");
+    let key = TableKey::try_from_slice(b"shard").unwrap();
+
+    store
+        .commit_table_batch(&table, &claim(&key, 100))
+        .await
+        .unwrap();
+    let (first, expires_at) = lease(&store, &table, &key).await;
+    assert_eq!(expires_at, Some(1_100));
+
+    for now in [1_000, 1_001, 1_099] {
+        clock.set_ms(now);
+        let refused = store.commit_table_batch(&table, &claim(&key, 100)).await;
+        assert!(is_live_lease(&refused, first), "at {now}: {refused:?}");
+        assert_eq!(lease(&store, &table, &key).await, (first, Some(1_100)));
+    }
+
+    // The boundary is inclusive, and each commit path reads the same clock.
+    clock.advance_ms(1);
+    let batch = claim(&key, 50);
+    let scoped = [ScopedTableBatch {
+        table: &table,
+        batch: &batch,
+    }];
+    store.commit_table_batches(&scoped).await.unwrap();
+    let (second, renewed) = lease(&store, &table, &key).await;
+    assert!(second > first);
+    assert_eq!(renewed, Some(1_150));
+
+    let checkpoint = StreamKey::from_slice(b"checkpoint");
+    let state = Vec::new();
+    let write = || CheckpointWrite {
+        expected: None,
+        schema_version: NonZeroU32::MIN,
+        position: Version::INITIAL,
+        state: &state,
+        mode: CheckpointMode::Advance,
+    };
+    clock.set_ms(1_149);
+    let refused = store
+        .commit_checkpoint_with_tables(&checkpoint, write(), &[], &scoped)
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(AtomicCheckpointError::Tables(
+                TableBatchesError::TableRejected {
+                    rejection: TableRejection::Conflict { .. },
+                    ..
+                }
+            ))
+        ),
+        "{refused:?}"
+    );
+    clock.set_ms(1_150);
+    store
+        .commit_checkpoint_with_tables(&checkpoint, write(), &[], &scoped)
+        .await
+        .unwrap();
+    let (third, last) = lease(&store, &table, &key).await;
+    assert!(third > second);
+    assert_eq!(last, Some(1_200));
+}
+
+#[tokio::test]
+async fn a_lease_beyond_the_last_tick_is_refused() {
+    let clock = Arc::new(ManualClock::new(u64::MAX - 1));
+    let store = on(&clock);
+    let table = StreamKey::from_slice(b"leases");
+    let key = TableKey::try_from_slice(b"shard").unwrap();
+    store
+        .commit_table_batch(&table, &claim(&key, 1))
+        .await
+        .unwrap();
+    let (first, expires_at) = lease(&store, &table, &key).await;
+    assert_eq!(expires_at, Some(u64::MAX));
+
+    clock.advance_ms(1);
+    let refused = store.commit_table_batch(&table, &claim(&key, 1)).await;
+    assert!(
+        matches!(
+            refused,
+            Err(TableError::Rejected(TableRejection::ExpiryOverflow { store_now, ttl_ms }))
+                if store_now.as_raw() == u64::MAX && ttl_ms == ms(1)
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(lease(&store, &table, &key).await, (first, Some(u64::MAX)));
+}
+
+#[tokio::test]
+async fn a_commit_reads_the_clock_once() {
+    let clock = Arc::new(CountingClock(ManualClock::new(0)));
+    let store = InMemoryStore::new().with_clock(Arc::<CountingClock>::clone(&clock));
+    let tables = [b"a", b"b"].map(|id| StreamKey::from_slice(id));
+    let keys = [b"1", b"2"].map(|key| TableKey::try_from_slice(key).unwrap());
+    let mut two = TableBatch::builder();
+    for key in &keys {
+        two.expect(key.clone(), ExpectedEntry::AbsentOrStoreExpired)
+            .put_expiring(key.clone(), Bytes::new(), EntryExpiry::AfterMs(ms(10)));
+    }
+    let batch = two.build().unwrap();
+    let scoped = tables.each_ref().map(|table| ScopedTableBatch {
+        table,
+        batch: &batch,
+    });
+    store.commit_table_batches(&scoped).await.unwrap();
+    for table in &tables {
+        for key in &keys {
+            assert_eq!(lease(&store, table, key).await.1, Some(11));
+        }
+    }
+    assert_eq!(clock.0.now_tick().as_raw(), 1);
+    store
+        .commit_table_batch(&tables[0], &TableBatch::default())
+        .await
+        .unwrap();
+    assert_eq!(clock.0.now_tick().as_raw(), 2);
 }

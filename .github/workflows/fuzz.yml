@@ -167,7 +167,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # afl.rs 0.18 builds on STABLE — no nightly pin (unlike the libFuzzer leg).
+      # afl.rs 0.19 builds on STABLE — no nightly pin (unlike the libFuzzer leg).
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
 

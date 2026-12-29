@@ -16,6 +16,8 @@ use mnesis_store::error::{AppendError, AppendValidationError};
 use mnesis_store::store::RawEventStore;
 use mnesis_store::value::{EventType, Metadata, Payload, SchemaVersion};
 use mnesis_store::wire;
+#[cfg(all(test, target_pointer_width = "64"))]
+use mnesis_store::{ErrorProvenance, StoreError};
 use mnesis_store::{PendingBatch, PendingEnvelope};
 use mnesis_wake::StreamNotifiers;
 #[cfg(feature = "tracing")]
@@ -36,6 +38,7 @@ mod atomic;
 mod inbox;
 
 mod table;
+pub use table::WHOLE_TABLE_LOCK_ABOVE_KEYS;
 
 mod watermark;
 
@@ -447,7 +450,7 @@ fn append_error(
             actual: None,
         };
     }
-    AppendError::Store(error)
+    AppendError::from_store(error)
 }
 
 /// A catalog key can exist without an event head. Invalid scalar data is not absence.
@@ -484,10 +487,12 @@ fn postgres_validation_err(
                 actual,
             }
         }
-        AppendValidationError::VersionOverflow => AppendError::Store(PostgresError::CorruptRow {
-            stream_id: ErrorId::from_display(id),
-            reason: ErrorId::from_display(&"version overflow"),
-        }),
+        AppendValidationError::VersionOverflow => {
+            AppendError::from_store(PostgresError::CorruptRow {
+                stream_id: ErrorId::from_display(id),
+                reason: ErrorId::from_display(&"version overflow"),
+            })
+        }
     }
 }
 
@@ -580,6 +585,26 @@ fn caller_byte_overflow_is_distinct_from_persisted_corruption() {
     ));
 }
 
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+#[allow(clippy::unwrap_used, reason = "the refused lengths are the fixture")]
+fn caller_byte_overflow_is_lasting_store_provenance() {
+    let refused = |length| {
+        validate_bytes(&[length], Limits::default())
+            .unwrap_err()
+            .provenance()
+    };
+    assert_eq!(refused(usize::MAX), ErrorProvenance::Store);
+    assert_eq!(
+        refused(usize::try_from(i64::MAX).unwrap()),
+        ErrorProvenance::Store
+    );
+    assert_eq!(
+        refused(usize::try_from(u32::MAX).unwrap()),
+        ErrorProvenance::Store
+    );
+}
+
 async fn read_key(
     conn: &mut sqlx::PgConnection,
     id: &(impl AsRef<[u8]> + Sync + ?Sized),
@@ -627,7 +652,7 @@ async fn create_key(
 
 /// Map a sqlx error to an `AppendError<PostgresError>` store variant.
 fn store_err<E: Into<sqlx::Error>>(e: E) -> AppendError<PostgresError> {
-    AppendError::Store(PostgresError::Sqlx(e.into()))
+    AppendError::from_store(PostgresError::Sqlx(e.into()))
 }
 
 /// Only the intended stream/version arbiter proves optimistic contention.
@@ -659,8 +684,8 @@ impl PostgresStore {
         expected_version: Option<Version>,
         envelopes: PendingBatch<'_>,
     ) -> Result<PgAllPos, AppendError<PostgresError>> {
-        let head = read_head(tx, id).await.map_err(AppendError::Store)?;
-        let current = head_version(head.as_ref(), id).map_err(AppendError::Store)?;
+        let head = read_head(tx, id).await.map_err(AppendError::from_store)?;
+        let current = head_version(head.as_ref(), id).map_err(AppendError::from_store)?;
         self.append_at(
             tx,
             Append {
@@ -695,7 +720,7 @@ impl PostgresStore {
             Some(number) => number,
             None => create_key(tx, append.stream)
                 .await
-                .map_err(AppendError::Store)?,
+                .map_err(AppendError::from_store)?,
         };
 
         let assigned = insert_run(tx, append.stream, number, envelopes)
@@ -784,7 +809,7 @@ impl RawEventStore for PostgresStore {
         expected_version: Option<Version>,
         envelopes: PendingBatch<'_>,
     ) -> Result<Self::AllPosition, AppendError<Self::Error>> {
-        validate_sizes(id, envelopes, self.inner.limits).map_err(AppendError::Store)?;
+        validate_sizes(id, envelopes, self.inner.limits).map_err(AppendError::from_store)?;
         // Runs at the pool default (READ COMMITTED). That is sufficient here
         // ONLY because `UNIQUE(stream_id, version)` arbitrates two concurrent
         // appends racing on the same next version: the loser's INSERT fails with
@@ -796,11 +821,13 @@ impl RawEventStore for PostgresStore {
 
         inbox::share(&mut tx, id)
             .await
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
         let position = self
             .append_in(&mut tx, id, expected_version, envelopes)
             .await?;
-        durability::commit(tx).await.map_err(AppendError::Store)?;
+        durability::commit(tx)
+            .await
+            .map_err(AppendError::from_store)?;
 
         // Wake AFTER durable commit (WakeSource contract: wake post-commit).
         self.notify_committed(id.as_bytes()).await;

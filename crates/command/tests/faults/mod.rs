@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt, TryStreamExt};
 use mnesis::Version;
-use mnesis_store::{AppendError, PendingBatch, PersistedEnvelope, RawEventStore, StreamKey};
+use mnesis_store::{
+    AppendError, ErrorProvenance, PendingBatch, PersistedEnvelope, RawEventStore, StoreError,
+    StreamKey,
+};
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 pub struct Gate {
@@ -64,6 +67,14 @@ pub enum FaultError<E> {
     #[error("write response unavailable")]
     Lost,
 }
+impl<E: StoreError> StoreError for FaultError<E> {
+    fn provenance(&self) -> ErrorProvenance {
+        match self {
+            Self::Store(source) => source.provenance(),
+            Self::Lost => ErrorProvenance::Store,
+        }
+    }
+}
 pub struct FaultStore<S> {
     pub inner: Arc<S>,
     fault: Mutex<Fault>,
@@ -88,9 +99,7 @@ impl<S> FaultStore<S> {
         *self.fault.lock() = fault;
     }
 }
-fn append_error<E: std::error::Error + 'static>(
-    error: AppendError<E>,
-) -> AppendError<FaultError<E>> {
+fn append_error<E: StoreError>(error: AppendError<E>) -> AppendError<FaultError<E>> {
     match error {
         AppendError::Conflict {
             stream_id,
@@ -101,7 +110,9 @@ fn append_error<E: std::error::Error + 'static>(
             expected,
             actual,
         },
-        AppendError::Store(cause) => AppendError::Store(FaultError::Store(cause)),
+        AppendError::NotApplied(cause) | AppendError::Store(cause) => {
+            AppendError::from_store(FaultError::Store(cause))
+        }
         #[allow(
             clippy::panic,
             reason = "new upstream error variants must fail this test harness loudly"

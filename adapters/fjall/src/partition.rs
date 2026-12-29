@@ -2,6 +2,7 @@
 //! ([`KeyspaceConfig`] + the `*_defaults`) and, once opened, how their on-disk
 //! **layout** is read and written ([`Partitions`]).
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use fjall::config::{
@@ -87,18 +88,91 @@ pub fn table_defaults() -> KeyspaceCreateOptions {
         .data_block_compression_policy(CompressionPolicy::all(CompressionType::Lz4))
 }
 
+/// Memory given to the two state-table keyspaces: the size each memtable may
+/// reach before it is flushed.
+///
+/// Fjall stores a keyspace's memtable size when it creates the keyspace and
+/// reads it back on every later open. A preset therefore applies only to
+/// keyspaces created by that open; an existing database keeps the sizes it was
+/// created with, and opening it with another preset is not an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateTableMemory {
+    entries_memtable: NonZeroU64,
+    expiry_memtable: NonZeroU64,
+}
+
+#[allow(
+    clippy::expect_used,
+    reason = "fixed nonzero sizes, checked at compile time"
+)]
+impl StateTableMemory {
+    const MIB_4: NonZeroU64 = NonZeroU64::new(4 * 1_024 * 1_024).expect("nonzero");
+    const MIB_8: NonZeroU64 = NonZeroU64::new(8 * 1_024 * 1_024).expect("nonzero");
+    const MIB_16: NonZeroU64 = NonZeroU64::new(16 * 1_024 * 1_024).expect("nonzero");
+    const MIB_64: NonZeroU64 = NonZeroU64::new(64 * 1_024 * 1_024).expect("nonzero");
+
+    /// 64 MiB for rows, Fjall's own default, and 4 MiB for the expiry index.
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self {
+            entries_memtable: Self::MIB_64,
+            expiry_memtable: Self::MIB_4,
+        }
+    }
+
+    /// For a store that holds few or no table rows: 8 MiB for rows, the least
+    /// Fjall recommends, and 4 MiB for the expiry index. A job queue writes far
+    /// more to disk under this preset, because rows are flushed before they are
+    /// replaced or deleted.
+    #[must_use]
+    pub const fn compact() -> Self {
+        Self {
+            entries_memtable: Self::MIB_8,
+            expiry_memtable: Self::MIB_4,
+        }
+    }
+
+    /// For a store whose tables carry a job queue or another workload that
+    /// keeps rewriting and deleting rows: 64 MiB for rows and 16 MiB for the
+    /// expiry index, so more short-lived index entries are replaced in memory
+    /// before they reach disk.
+    #[must_use]
+    pub const fn churn() -> Self {
+        Self {
+            entries_memtable: Self::MIB_64,
+            expiry_memtable: Self::MIB_16,
+        }
+    }
+}
+
+impl Default for StateTableMemory {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
+/// Options for `state_entries` under a memory preset.
+pub fn state_entries_options(memory: StateTableMemory) -> KeyspaceCreateOptions {
+    table_defaults().max_memtable_size(memory.entries_memtable.get())
+}
+
+/// Options for `state_expiry` under a memory preset.
+pub fn state_expiry_options(memory: StateTableMemory) -> KeyspaceCreateOptions {
+    expiry_index_defaults().max_memtable_size(memory.expiry_memtable.get())
+}
+
 /// Options for the `state_expiry` secondary index: range-scan only (`8 KiB`
 /// blocks, all-levels LZ4, and Bloom filters disabled because `state_expiry` is
-/// never point-read) plus a `4 MiB` memtable and compact leveled target
+/// never point-read) plus a compact leveled target
 /// (`l0_threshold = 2`, `2 MiB` `SSTables` = `4 MiB` L1 base instead of `256 MiB`)
 /// so leading-edge expiry and delete tombstones compact 64× earlier instead of
 /// accumulating across sequential `scan_expired_entries` sweeps.
-pub fn expiry_index_defaults() -> KeyspaceCreateOptions {
+/// [`StateTableMemory`] sets its memtable size.
+fn expiry_index_defaults() -> KeyspaceCreateOptions {
     KeyspaceCreateOptions::default()
         .data_block_size_policy(BlockSizePolicy::all(8_192))
         .data_block_compression_policy(CompressionPolicy::all(CompressionType::Lz4))
         .filter_policy(FilterPolicy::disabled())
-        .max_memtable_size(4 * 1_024 * 1_024)
         .compaction_strategy(Arc::new(
             fjall::compaction::Leveled::default()
                 .with_l0_threshold(2)

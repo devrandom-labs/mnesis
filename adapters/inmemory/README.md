@@ -17,6 +17,14 @@ mnesis-inmemory = "0.7"
 let store = InMemoryStore::default().into_store();
 ```
 
+Pass a clock to expire state-table leases without waiting:
+
+```rust
+let clock = Arc::new(ManualClock::new(0));
+let store = InMemoryStore::new().with_clock(clock.clone());
+clock.advance_ms(30_000);
+```
+
 ## Features
 
 | Feature | Adds |

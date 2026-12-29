@@ -1,23 +1,30 @@
 //! `PostgresStore` conformance against the executable store contract (#281).
 //!
-//! Skips (passes vacuously) when `DATABASE_URL` is unset — the native test hook
-//! supplies a real URL in CI and runs serially (`--test-threads=1`), so each
-//! test's fresh-store factory TRUNCATEs for isolation.
+//! A local run without `DATABASE_URL` skips. CI sets `MNESIS_REQUIRE_DATABASE`,
+//! which turns that skip into a failure. Tests run serially
+//! (`--test-threads=1`), so each test's fresh-store factory TRUNCATEs for
+//! isolation.
 
 #![allow(clippy::unwrap_used, reason = "tests")]
 #![allow(clippy::expect_used, reason = "tests")]
 #![allow(clippy::missing_panics_doc, reason = "tests")]
 
-use mnesis_postgres::{History, PgAllPos, PostgresStore};
+#[path = "support/limits.rs"]
+mod limits;
 
-fn have_db() -> bool {
-    std::env::var("DATABASE_URL").is_ok()
+use mnesis_postgres::{History, PgAllPos, PostgresStore};
+use mnesis_store_testing::{Gate, env_gate};
+#[cfg(all(feature = "projection", feature = "snapshot"))]
+use sqlx::PgPool;
+
+fn database() -> Gate {
+    env_gate("DATABASE_URL", "MNESIS_REQUIRE_DATABASE")
 }
 
-/// Fresh store over truncated tables. Only called when `have_db()`.
+/// Fresh store over truncated tables. Only called behind [`database`].
 async fn open_fresh() -> (PostgresStore, ()) {
-    let url = std::env::var("DATABASE_URL").expect("guarded by skip_unless");
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let url = std::env::var("DATABASE_URL").expect("guarded by the gate");
+    let pool = limits::pool_options()
         .max_connections(12)
         .connect(&url)
         .await
@@ -46,8 +53,8 @@ async fn open_fresh() -> (PostgresStore, ()) {
 
 async fn reopen_existing(store: PostgresStore, (): ()) -> (PostgresStore, ()) {
     drop(store);
-    let url = std::env::var("DATABASE_URL").expect("guarded by skip_unless");
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let url = std::env::var("DATABASE_URL").expect("guarded by the gate");
+    let pool = limits::pool_options()
         .max_connections(12)
         .connect(&url)
         .await
@@ -58,8 +65,8 @@ async fn reopen_existing(store: PostgresStore, (): ()) -> (PostgresStore, ()) {
 
 #[cfg(feature = "projection")]
 async fn sample_position(txid: u64, seq: u64) -> PgAllPos {
-    let url = std::env::var("DATABASE_URL").expect("guarded by skip_unless");
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let url = std::env::var("DATABASE_URL").expect("guarded by the gate");
+    let pool = limits::pool_options()
         .max_connections(2)
         .connect(&url)
         .await
@@ -76,43 +83,89 @@ async fn sample_position(txid: u64, seq: u64) -> PgAllPos {
 
 mnesis_store_testing::conformance_command_inbox! {
     factory: open_fresh,
-    skip_unless: have_db,
+    gate: database,
 }
 
 // Optional atomic laws live in atomic_tests.rs with the import feature.
 mnesis_store_testing::conformance! {
     factory: open_fresh,
-    skip_unless: have_db,
+    gate: database,
 }
 
 // "Reopen" = a brand-new pool + store over the same database (no truncate!).
 mnesis_store_testing::conformance_lifecycle! {
     open: open_fresh,
     reopen: reopen_existing,
-    skip_unless: have_db,
+    gate: database,
 }
 
 mnesis_store_testing::conformance_state_table! {
     factory: open_fresh,
-    skip_unless: have_db,
+    gate: database,
+}
+
+#[cfg(feature = "projection")]
+mnesis_store_testing::conformance_table_batches! {
+    factory: open_fresh,
+    positions: (sample_position(1, 5).await, sample_position(2, 1).await),
+    gate: database,
+}
+
+/// The guard is the caller's pool, which the store never closes itself.
+#[cfg(all(feature = "projection", feature = "snapshot"))]
+async fn open_with_pool() -> (PostgresStore, PgPool) {
+    let (store, ()) = open_fresh().await;
+    drop(store);
+    open_existing().await
+}
+
+#[cfg(all(feature = "projection", feature = "snapshot"))]
+async fn open_existing() -> (PostgresStore, PgPool) {
+    let url = std::env::var("DATABASE_URL").expect("guarded by the gate");
+    let pool = limits::pool_options()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("connect pool");
+    let store = PostgresStore::from_pool(pool.clone())
+        .await
+        .expect("from_pool");
+    (store, pool)
+}
+
+#[cfg(all(feature = "projection", feature = "snapshot"))]
+mnesis_store_testing::conformance_commit_certainty! {
+    open: open_with_pool,
+    close: |store: PostgresStore, pool: PgPool| async move {
+        pool.close().await;
+        (store, pool)
+    },
+    reopen: |closed: PostgresStore, _pool: PgPool| async move {
+        drop(closed);
+        open_existing().await
+    },
+    // Registration is in-process and needs no connection.
+    answers_after_close: &["register"],
+    positions: (sample_position(1, 5).await, sample_position(2, 1).await),
+    gate: database,
 }
 
 mnesis_store_testing::conformance_all_watermark! {
     factory: open_fresh,
-    skip_unless: have_db,
+    gate: database,
 }
 
 mnesis_store_testing::conformance_state_table_lifecycle! {
     open: open_fresh,
     reopen: reopen_existing,
-    skip_unless: have_db,
+    gate: database,
 }
 
 #[cfg(feature = "projection")]
 mnesis_store_testing::conformance_atomic_projection! {
     factory: open_fresh,
     positions: (sample_position(1, 5).await, sample_position(2, 1).await),
-    skip_unless: have_db,
+    gate: database,
 }
 
 // ---------------------------------------------------------------------------
@@ -132,5 +185,5 @@ fn pg_all_pos_ord_txid_first() {
 
 mnesis_store_testing::conformance_policy_inbox! {
     factory: open_fresh,
-    skip_unless: have_db,
+    gate: database,
 }

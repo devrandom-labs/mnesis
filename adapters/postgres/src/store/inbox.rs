@@ -6,7 +6,7 @@ use bytes::Bytes;
 use mnesis::{ErrorId, Version};
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome,
-    CommandReceipt, CommandWrite, RecordedCommand, Recording,
+    CommandReceipt, CommandWrite, InboxError, RecordedCommand, Recording,
 };
 use mnesis_store::{AppendError, Payload, SchemaVersion, StreamKey};
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -213,8 +213,8 @@ async fn record(
     Ok(())
 }
 
-impl CommandInbox for PostgresStore {
-    async fn transfer_authority(
+impl PostgresStore {
+    async fn advance_authority(
         &self,
         stream: &StreamKey,
         expected: Option<NonZeroU64>,
@@ -250,13 +250,35 @@ impl CommandInbox for PostgresStore {
         Ok(change)
     }
 
-    async fn lookup_command(
+    async fn recorded_command(
         &self,
         stream: &StreamKey,
         key: CommandKey,
     ) -> Result<CommandLookup<PgAllPos>, PostgresError> {
         let mut conn = self.pool().acquire().await.map_err(PostgresError::Sqlx)?;
         lookup(&mut conn, stream, key, self.inner.limits, self.history()).await
+    }
+}
+
+impl CommandInbox for PostgresStore {
+    async fn transfer_authority(
+        &self,
+        stream: &StreamKey,
+        expected: Option<NonZeroU64>,
+    ) -> Result<AuthorityChange, InboxError<PostgresError>> {
+        self.advance_authority(stream, expected)
+            .await
+            .map_err(InboxError::from_store)
+    }
+
+    async fn lookup_command(
+        &self,
+        stream: &StreamKey,
+        key: CommandKey,
+    ) -> Result<CommandLookup<PgAllPos>, InboxError<PostgresError>> {
+        self.recorded_command(stream, key)
+            .await
+            .map_err(InboxError::from_store)
     }
 
     async fn commit_command(
@@ -266,11 +288,11 @@ impl CommandInbox for PostgresStore {
     ) -> Result<CommandCommit<PgAllPos>, AppendError<PostgresError>> {
         let mut tx = transaction(self, stream)
             .await
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
         if let Recording::Record { key, .. } = &write.recording {
             match lookup(&mut tx, stream, *key, self.inner.limits, self.history())
                 .await
-                .map_err(AppendError::Store)?
+                .map_err(AppendError::from_store)?
             {
                 CommandLookup::Recorded(value) => return Ok(CommandCommit::Replayed(value)),
                 CommandLookup::FingerprintMismatch => {
@@ -281,7 +303,7 @@ impl CommandInbox for PostgresStore {
         }
         let current = authority(&mut tx, stream)
             .await
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
         let Some(owner) = current.filter(|owner| owner.epoch == write.epoch) else {
             return Ok(CommandCommit::StaleAuthority {
                 current: current.map(|owner| owner.epoch),
@@ -310,10 +332,10 @@ impl PostgresStore {
                 ],
                 self.inner.limits,
             )
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
         }
         let receipt = if let Some(batch) = write.events {
-            validate_sizes(stream, batch, self.inner.limits).map_err(AppendError::Store)?;
+            validate_sizes(stream, batch, self.inner.limits).map_err(AppendError::from_store)?;
             let position = match known_head {
                 Some(head) => {
                     self.append_at(
@@ -325,7 +347,7 @@ impl PostgresStore {
                             expected: write.expected,
                         },
                         batch,
-                        AppendError::Store,
+                        AppendError::from_store,
                     )
                     .await
                 }
@@ -341,8 +363,8 @@ impl PostgresStore {
             } else {
                 let stored = read_head(&mut tx, stream)
                     .await
-                    .map_err(AppendError::Store)?;
-                head_version(stored.as_ref(), stream).map_err(AppendError::Store)?
+                    .map_err(AppendError::from_store)?;
+                head_version(stored.as_ref(), stream).map_err(AppendError::from_store)?
             };
             if actual != write.expected {
                 return Err(AppendError::Conflict {
@@ -359,9 +381,11 @@ impl PostgresStore {
         if let Recording::Record { key, outcome } = write.recording {
             record(&mut tx, owner.number, key, &outcome, receipt)
                 .await
-                .map_err(AppendError::Store)?;
+                .map_err(AppendError::from_store)?;
         }
-        durability::commit(tx).await.map_err(AppendError::Store)?;
+        durability::commit(tx)
+            .await
+            .map_err(AppendError::from_store)?;
         if receipt.position.is_some() {
             self.notify_committed(stream.as_bytes()).await;
         }

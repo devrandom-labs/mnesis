@@ -159,7 +159,7 @@ async fn post_persist_panic_keeps_exactly_once_history_and_requires_reload() {
         assert_unusable(&mut root);
         assert!(matches!(
             repo.save(&mut root, &one_event()).await,
-            Err(mnesis_store::StoreError::Kernel(
+            Err(mnesis_store::RepositoryError::Kernel(
                 KernelError::PoisonedAggregate
             ))
         ));

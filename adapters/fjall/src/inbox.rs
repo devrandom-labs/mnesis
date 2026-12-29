@@ -9,8 +9,8 @@ use fjall::{Readable, SingleWriterWriteTx};
 use mnesis::{ErrorId, Version};
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandReceipt,
-    CommandWrite, GuardedCommit, GuardedWrite, Policy, PolicyChange, PolicyInbox, PolicyRead,
-    PolicyRevision, PolicyValue, RecordedCommand, Recording,
+    CommandWrite, GuardedCommit, GuardedWrite, InboxError, Policy, PolicyChange, PolicyInbox,
+    PolicyRead, PolicyRevision, PolicyValue, RecordedCommand, Recording,
 };
 use mnesis_store::{AppendError, PendingBatch, StreamKey};
 use std::sync::Arc;
@@ -58,7 +58,7 @@ impl Storage {
         let Some(owner) = self
             .partitions
             .authority(&tx, stream)
-            .map_err(AppendError::Store)?
+            .map_err(AppendError::from_store)?
         else {
             return Ok(CommandCommit::StaleAuthority { current: None });
         };
@@ -66,7 +66,7 @@ impl Storage {
             match self
                 .partitions
                 .recorded(&tx, stream, owner.scope, *key)
-                .map_err(AppendError::Store)?
+                .map_err(AppendError::from_store)?
             {
                 CommandLookup::Recorded(record) => return Ok(CommandCommit::Replayed(record)),
                 CommandLookup::FingerprintMismatch => {
@@ -110,7 +110,7 @@ impl Storage {
                 None => self
                     .partitions
                     .read_version(&tx, stream)
-                    .map_err(AppendError::Store)?,
+                    .map_err(AppendError::from_store)?,
             };
             let version = Version::new(head);
             if version != write.expected {
@@ -131,7 +131,7 @@ impl Storage {
                 .record(&mut tx, scope, key, RecordedCommand { outcome, receipt });
         }
         tx.commit()
-            .map_err(|error| AppendError::Store(FjallError::Io(error)))?;
+            .map_err(|error| AppendError::from_store(FjallError::Io(error)))?;
         if receipt.position.is_some() {
             self.notifiers.wake(stream.as_bytes());
         }
@@ -194,21 +194,21 @@ impl Storage {
         let policy = self
             .partitions
             .policy(&tx, stream)
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
         if policy.as_ref().map(PolicyRow::revision) != expected_policy {
             let value = policy
                 .map(|row| row.value(stream))
                 .transpose()
-                .map_err(AppendError::Store)?;
+                .map_err(AppendError::from_store)?;
             return self
                 .observe(&tx, stream, Some(write.key), value)
                 .map(GuardedCommit::StalePolicy)
-                .map_err(AppendError::Store);
+                .map_err(AppendError::from_store);
         }
         let authority = self
             .partitions
             .authority(&tx, stream)
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
         let Some(owner) = authority
             .as_ref()
             .filter(|owner| owner.epoch == write.epoch)
@@ -221,14 +221,14 @@ impl Storage {
         let actual = self
             .partitions
             .guarded_head(&tx, stream)
-            .map_err(AppendError::Store)?;
+            .map_err(AppendError::from_store)?;
         if actual < write.expected {
             return Ok(GuardedCommit::HeadRegressed { actual });
         }
         let result = match self
             .partitions
             .recorded(&tx, stream, owner.scope, write.key)
-            .map_err(AppendError::Store)?
+            .map_err(AppendError::from_store)?
         {
             CommandLookup::Recorded(record) => CommandCommit::Replayed(record),
             CommandLookup::FingerprintMismatch => CommandCommit::FingerprintMismatch,
@@ -268,8 +268,12 @@ impl PolicyInbox for FjallStore {
         &self,
         stream: &StreamKey,
         key: Option<CommandKey>,
-    ) -> Result<PolicyRead<GlobalSeq>, FjallError> {
-        let slot = self.executor.reserve().await?;
+    ) -> Result<PolicyRead<GlobalSeq>, InboxError<FjallError>> {
+        let slot = self
+            .executor
+            .reserve()
+            .await
+            .map_err(InboxError::from_store)?;
         let storage = Arc::clone(&self.storage);
         let owned_stream = stream.clone();
         slot.submit(move || {
@@ -283,7 +287,9 @@ impl PolicyInbox for FjallStore {
             drop(snapshot);
             observed
         })
-        .await?
+        .await
+        .flatten()
+        .map_err(InboxError::from_store)
     }
 
     async fn compare_policy(
@@ -291,12 +297,18 @@ impl PolicyInbox for FjallStore {
         stream: &StreamKey,
         expected: Option<PolicyRevision>,
         value: PolicyValue,
-    ) -> Result<PolicyChange, FjallError> {
-        let slot = self.executor.reserve().await?;
+    ) -> Result<PolicyChange, InboxError<FjallError>> {
+        let slot = self
+            .executor
+            .reserve()
+            .await
+            .map_err(InboxError::from_store)?;
         let storage = Arc::clone(&self.storage);
         let owned_stream = stream.clone();
         slot.submit(move || storage.replace_policy(&owned_stream, expected, &value))
-            .await?
+            .await
+            .flatten()
+            .map_err(InboxError::from_store)
     }
 
     async fn commit_guarded(
@@ -305,7 +317,11 @@ impl PolicyInbox for FjallStore {
         expected_policy: Option<PolicyRevision>,
         write: GuardedWrite<'_>,
     ) -> Result<GuardedCommit<GlobalSeq>, AppendError<FjallError>> {
-        let slot = self.executor.reserve().await.map_err(AppendError::Store)?;
+        let slot = self
+            .executor
+            .reserve()
+            .await
+            .map_err(AppendError::from_store)?;
         let storage = Arc::clone(&self.storage);
         let owned_stream = stream.clone();
         let GuardedWrite {
@@ -330,7 +346,7 @@ impl PolicyInbox for FjallStore {
             )
         })
         .await
-        .map_err(AppendError::Store)?
+        .map_err(AppendError::from_store)?
     }
 }
 
@@ -339,24 +355,36 @@ impl CommandInbox for FjallStore {
         &self,
         stream: &StreamKey,
         expected: Option<NonZeroU64>,
-    ) -> Result<AuthorityChange, FjallError> {
-        let slot = self.executor.reserve().await?;
+    ) -> Result<AuthorityChange, InboxError<FjallError>> {
+        let slot = self
+            .executor
+            .reserve()
+            .await
+            .map_err(InboxError::from_store)?;
         let storage = Arc::clone(&self.storage);
         let owned_stream = stream.clone();
         slot.submit(move || storage.transfer(&owned_stream, expected))
-            .await?
+            .await
+            .flatten()
+            .map_err(InboxError::from_store)
     }
 
     async fn lookup_command(
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> Result<CommandLookup<GlobalSeq>, FjallError> {
-        let slot = self.executor.reserve().await?;
+    ) -> Result<CommandLookup<GlobalSeq>, InboxError<FjallError>> {
+        let slot = self
+            .executor
+            .reserve()
+            .await
+            .map_err(InboxError::from_store)?;
         let storage = Arc::clone(&self.storage);
         let owned_stream = stream.clone();
         slot.submit(move || storage.lookup(&owned_stream, key))
-            .await?
+            .await
+            .flatten()
+            .map_err(InboxError::from_store)
     }
 
     async fn commit_command(
@@ -364,7 +392,11 @@ impl CommandInbox for FjallStore {
         stream: &StreamKey,
         write: CommandWrite<'_>,
     ) -> Result<CommandCommit<GlobalSeq>, AppendError<FjallError>> {
-        let slot = self.executor.reserve().await.map_err(AppendError::Store)?;
+        let slot = self
+            .executor
+            .reserve()
+            .await
+            .map_err(AppendError::from_store)?;
         let storage = Arc::clone(&self.storage);
         let owned_stream = stream.clone();
         // Only admitted operations copy borrowed envelopes for the blocking worker.
@@ -387,6 +419,6 @@ impl CommandInbox for FjallStore {
             )
         })
         .await
-        .map_err(AppendError::Store)?
+        .map_err(AppendError::from_store)?
     }
 }

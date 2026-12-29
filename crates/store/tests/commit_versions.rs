@@ -138,7 +138,7 @@ async fn overflow_precedes_encoding_metadata_storage_and_wakes() {
     );
     assert!(matches!(
         repo.save(&mut root, &three()).await,
-        Err(mnesis_store::StoreError::VersionOverflow)
+        Err(mnesis_store::RepositoryError::VersionOverflow)
     ));
     assert_eq!(encoded.load(Ordering::SeqCst), 0);
     assert_eq!(metadata.load(Ordering::SeqCst), 0);

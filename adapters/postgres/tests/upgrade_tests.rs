@@ -6,6 +6,12 @@
     reason = "native test assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 use bytes::Bytes;
 use futures::TryStreamExt;
 use mnesis::Version;
@@ -29,8 +35,8 @@ use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 
 async fn previous(version: i64) -> Option<PgPool> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    let pool = PgPool::connect(&url).await.unwrap();
+    let url = database::url()?;
+    let pool = limits::pool_options().connect(&url).await.unwrap();
     sqlx::raw_sql("DROP SCHEMA IF EXISTS mnesis CASCADE; DROP VIEW IF EXISTS public.events")
         .execute(&pool)
         .await

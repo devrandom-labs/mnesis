@@ -15,6 +15,7 @@
 use core::future::Future;
 use core::num::NonZeroU64;
 
+use crate::error::{ErrorProvenance, StoreError};
 use crate::{AppendError, Payload, PendingBatch, RawEventStore, SchemaVersion, StreamKey, Version};
 
 mod policy;
@@ -135,6 +136,32 @@ impl AuthorityChange {
     }
 }
 
+/// A failed inbox read or authority/policy write.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum InboxError<E> {
+    /// [`ErrorProvenance::NotApplied`]: the call was refused before it ran, or
+    /// its transaction ended without a commit, for a passing cause. The same
+    /// call may be repeated as it is.
+    #[error("inbox call was not applied")]
+    NotApplied(#[source] E),
+    /// [`ErrorProvenance::Store`]: a write may have taken effect, or the cause
+    /// is lasting. Reload before another decision.
+    #[error("inbox storage failed")]
+    Store(#[source] E),
+}
+
+impl<E: StoreError> InboxError<E> {
+    /// Wrap an adapter error in the variant its provenance selects.
+    #[must_use]
+    pub fn from_store(error: E) -> Self {
+        match error.provenance() {
+            ErrorProvenance::NotApplied => Self::NotApplied(error),
+            ErrorProvenance::Store => Self::Store(error),
+        }
+    }
+}
+
 /// Atomic command writes under stream ownership.
 ///
 /// Implement only if the backend can serialize ownership transfer, stream
@@ -154,14 +181,14 @@ pub trait CommandInbox: RawEventStore {
         &self,
         stream: &StreamKey,
         expected: Option<NonZeroU64>,
-    ) -> impl Future<Output = Result<AuthorityChange, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<AuthorityChange, InboxError<Self::Error>>> + Send;
 
     /// Read one original result without scanning events or consulting the epoch.
     fn lookup_command(
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> impl Future<Output = Result<CommandLookup<Self::AllPosition>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<CommandLookup<Self::AllPosition>, InboxError<Self::Error>>> + Send;
 
     /// Commit one command. A stream/version mismatch uses the ordinary
     /// optimistic append conflict, including for eventless decisions.

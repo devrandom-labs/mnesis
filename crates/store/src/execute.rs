@@ -202,16 +202,16 @@ impl<A: Aggregate, R: Repository<A>> CommandRepository<A> for R {}
 #[cfg(test)]
 mod error_tests {
     use super::ExecuteError;
-    use crate::error::StoreError;
+    use crate::error::RepositoryError;
     use mnesis::{ErrorId, Version};
 
     type TestStoreError =
-        StoreError<std::io::Error, std::convert::Infallible, std::convert::Infallible>;
+        RepositoryError<std::io::Error, std::convert::Infallible, std::convert::Infallible>;
     type TestExecuteError = ExecuteError<&'static str, TestStoreError>;
 
     #[test]
     fn conflict_store_error_is_conflict() {
-        let e: TestExecuteError = ExecuteError::Store(StoreError::Conflict {
+        let e: TestExecuteError = ExecuteError::Store(RepositoryError::Conflict {
             stream_id: ErrorId::from_display(&"s"),
             expected: Some(Version::INITIAL),
             actual: None,

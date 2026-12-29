@@ -7,25 +7,31 @@
     reason = "test assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 use std::num::{NonZeroU32, NonZeroU64};
 
 use bytes::Bytes;
 use mnesis_postgres::{Limits, PostgresError, PostgresStore};
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome,
-    CommandWrite, GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRevision,
-    PolicyValue, Recording,
+    CommandWrite, GuardedCommit, GuardedWrite, InboxError, PolicyChange, PolicyInbox,
+    PolicyRevision, PolicyValue, Recording,
 };
 use mnesis_store::{
     AppendError, Payload, PendingBatch, SchemaVersion, StreamKey, Version, pending_envelope,
 };
 use sqlx::PgPool;
 use sqlx::error::DatabaseError;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgConnectOptions;
 
 async fn fixture() -> Option<PgPool> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    let admin = PgPool::connect(&url).await.unwrap();
+    let url = database::url()?;
+    let admin = limits::pool_options().connect(&url).await.unwrap();
     PostgresStore::migrate(&admin).await.unwrap();
     Some(admin)
 }
@@ -60,10 +66,10 @@ async fn policy_compare_respects_the_same_byte_limit_as_read() {
         .await;
     assert!(matches!(
         replacement,
-        Err(PostgresError::RowLimit {
+        Err(InboxError::Store(PostgresError::RowLimit {
             actual: 129,
             limit: 128
-        })
+        }))
     ));
     let policy = store.read_policy(&id, None).await.unwrap().policy.unwrap();
     assert_eq!(policy.revision, first);
@@ -97,10 +103,10 @@ async fn assert_policy_read_budget(
     let narrow_read = store.read_policy(id, None).await;
     assert!(matches!(
         narrow_read,
-        Err(PostgresError::RowLimit {
+        Err(InboxError::Store(PostgresError::RowLimit {
             actual: 129,
             limit: 128
-        })
+        }))
     ));
     let write = || GuardedWrite {
         key: CommandKey {
@@ -181,8 +187,14 @@ async fn policy_revision_exhaustion_and_corrupt_rows_fail_closed() {
         .unwrap();
     sqlx::query("ALTER TABLE mnesis.inbox_policies ADD CONSTRAINT inbox_policies_revision_check CHECK (revision BETWEEN 1 AND 18446744073709551615)")
         .execute(&admin).await.unwrap();
-    assert!(matches!(read, Err(PostgresError::CorruptRow { .. })));
-    assert!(matches!(compare, Err(PostgresError::CorruptRow { .. })));
+    assert!(matches!(
+        read,
+        Err(InboxError::Store(PostgresError::CorruptRow { .. }))
+    ));
+    assert!(matches!(
+        compare,
+        Err(InboxError::Store(PostgresError::CorruptRow { .. }))
+    ));
     assert!(matches!(opened, Err(PostgresError::Schema { .. })));
 }
 
@@ -224,7 +236,10 @@ async fn policy_compare_rolls_back_a_rewrite_detected_in_returning() {
     .unwrap();
     let observed = store.read_policy(&id, None).await.unwrap().policy.unwrap();
     assert!(matches!(opened, Err(PostgresError::Schema { .. })));
-    assert!(matches!(compared, Err(PostgresError::Schema { .. })));
+    assert!(matches!(
+        compared,
+        Err(InboxError::Store(PostgresError::Schema { .. }))
+    ));
     assert_eq!(observed.revision, first);
     assert_eq!(observed.value.as_slice(), b"first");
 }
@@ -244,7 +259,7 @@ async fn policy_issuer_can_compare_and_observe_without_command_or_ddl_grants() {
         .as_ref()
         .clone()
         .username("mnesis_policy_issuer");
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
+    let pool = limits::pool_options().connect_with(options).await.unwrap();
     let store = PostgresStore::from_pool(pool.clone()).await.unwrap();
     let id = StreamKey::from_slice(b"policy-issuer");
     let first = PolicyRevision::new(NonZeroU64::MIN);
@@ -269,7 +284,7 @@ async fn policy_issuer_can_compare_and_observe_without_command_or_ddl_grants() {
         fingerprint: [0; 32],
     };
     assert!(
-        matches!(store.read_policy(&id, Some(key)).await, Err(PostgresError::Sqlx(error))
+        matches!(store.read_policy(&id, Some(key)).await, Err(InboxError::Store(PostgresError::Sqlx(error)))
         if error.as_database_error().and_then(DatabaseError::code).as_deref() == Some("42501"))
     );
     for statement in [
@@ -289,7 +304,7 @@ async fn policy_issuer_can_compare_and_observe_without_command_or_ddl_grants() {
         .execute(&admin).await.unwrap();
     assert!(
         matches!(store.compare_policy(&id, Some(next), PolicyValue::from_slice(b"denied").unwrap()).await,
-        Err(PostgresError::Sqlx(error))
+        Err(InboxError::Store(PostgresError::Sqlx(error)))
         if error.as_database_error().and_then(DatabaseError::code).as_deref() == Some("42501"))
     );
     let unchanged = store.read_policy(&id, None).await.unwrap().policy.unwrap();
@@ -324,7 +339,7 @@ async fn writer(admin: &PgPool) -> PgConnectOptions {
 async fn restricted_writer_recovers_original_receipt_after_reopen_and_cannot_rewrite_it() {
     let Some(admin) = fixture().await else { return };
     let options = writer(&admin).await;
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .connect_with(options.clone())
         .await
         .unwrap();
@@ -373,7 +388,7 @@ async fn restricted_writer_recovers_original_receipt_after_reopen_and_cannot_rew
     );
     drop(store);
     pool.close().await;
-    let fresh = PgPoolOptions::new().connect_with(options).await.unwrap();
+    let fresh = limits::pool_options().connect_with(options).await.unwrap();
     let reopened = PostgresStore::from_pool(fresh.clone()).await.unwrap();
     let CommandLookup::Recorded(record) = reopened.lookup_command(&stream, key).await.unwrap()
     else {

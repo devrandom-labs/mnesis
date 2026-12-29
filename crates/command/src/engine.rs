@@ -6,7 +6,7 @@ use std::time::Duration;
 use metrics::{Gauge, gauge};
 use mnesis::{AggregateRoot, EventOf, Handle, KernelError, Version};
 use mnesis_store::{
-    CommandRepository, EventStore, ExecuteError, RawEventStore, Repository, Store, StoreError,
+    CommandRepository, EventStore, ExecuteError, RawEventStore, Repository, RepositoryError, Store,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -191,12 +191,12 @@ where
         &mut self,
         id: I,
         previous: Option<Request<C, I>>,
-        error: StoreError<S::Error, CodecError, CodecError>,
+        error: RepositoryError<S::Error, CodecError, CodecError>,
     ) -> Result<(), Error<A::Error, I, S::Error>> {
         match error {
-            StoreError::Encode(_) | StoreError::Envelope(_) | StoreError::VersionOverflow => {
-                self.failure(previous, Cause::Store(error))
-            }
+            RepositoryError::Encode(_)
+            | RepositoryError::Envelope(_)
+            | RepositoryError::VersionOverflow => self.failure(previous, Cause::Store(error)),
             // Adapter errors in released Mnesis do not prove COMMIT failed.
             _ => Err(Error::Uncertain {
                 command: id,

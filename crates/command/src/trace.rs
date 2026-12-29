@@ -1,9 +1,11 @@
 use std::future::Future;
+#[cfg(feature = "tracing")]
+use std::pin::Pin;
+#[cfg(feature = "tracing")]
+use std::task::{Context, Poll};
 
 #[cfg(feature = "tracing")]
-use tracing::instrument::WithSubscriber;
-#[cfg(feature = "tracing")]
-use tracing::{Dispatch, Instrument, Span, debug_span, dispatcher, info, info_span};
+use tracing::{Dispatch, Span, debug_span, dispatcher, info, info_span};
 
 use crate::Error;
 #[cfg(feature = "metrics")]
@@ -129,15 +131,45 @@ impl Scope {
     pub async fn run<F: Future>(self, future: F) -> F::Output {
         #[cfg(feature = "tracing")]
         {
-            future
-                .instrument(self.span.clone())
-                .with_subscriber(self.subscriber.clone())
-                .await
+            ScopedFuture {
+                future: Some(Box::pin(future)),
+                scope: self,
+            }
+            .await
         }
         #[cfg(not(feature = "tracing"))]
         {
             let _ = self;
             future.await
+        }
+    }
+}
+#[cfg(feature = "tracing")]
+struct ScopedFuture<F> {
+    future: Option<Pin<Box<F>>>,
+    scope: Scope,
+}
+#[cfg(feature = "tracing")]
+impl<F: Future> Future for ScopedFuture<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Self { future, scope } = &mut *self;
+        let Some(inner) = future.as_mut() else {
+            return Poll::Pending;
+        };
+        let polled = scope.sync(|| inner.as_mut().poll(cx));
+        if polled.is_ready() {
+            scope.sync(|| drop(future.take()));
+        }
+        polled
+    }
+}
+#[cfg(feature = "tracing")]
+impl<F> Drop for ScopedFuture<F> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.future.take() {
+            self.scope.sync(|| drop(inner));
         }
     }
 }

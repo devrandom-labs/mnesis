@@ -21,18 +21,20 @@ use mnesis::ErrorId;
 use mnesis::Version;
 use mnesis_store::batch::BatchSize;
 use mnesis_store::envelope::{EnvelopeError, PendingBatch, PendingEnvelope, PersistedEnvelope};
-use mnesis_store::error::{AppendError, AppendValidationError};
+use mnesis_store::error::{AppendError, AppendValidationError, ErrorProvenance, StoreError};
 #[cfg(feature = "import")]
 use mnesis_store::import::{
     AtomicAppend, AtomicAppendError, PlannedAppend, validate_atomic_runs, validate_distinct_targets,
 };
 use mnesis_store::store::{AllPosition, RawEventStore};
+use mnesis_store::table::ClockSource;
 use mnesis_store::value::SchemaVersion;
 use mnesis_store::wake::WakeSource;
 use mnesis_store::wire::{self, FrameOffsets};
 use mnesis_wake::{NotifyError, StreamNotifiers, WakeReg};
 
 mod checkpoint;
+mod clock;
 #[cfg(feature = "export")]
 mod export;
 mod inbox;
@@ -87,6 +89,21 @@ pub enum InMemoryStoreError {
     /// Failed to register a per-stream subscription wake handle.
     #[error("subscription wake registration failed")]
     Subscription(#[from] NotifyError),
+}
+
+/// No in-memory commit can be uncertain; damaged rows, exhausted counters and
+/// unframeable inputs are lasting failures that repeating the same call cannot cure.
+impl StoreError for InMemoryStoreError {
+    fn provenance(&self) -> ErrorProvenance {
+        match self {
+            Self::Subscription(source) => source.provenance(),
+            Self::Wire(_)
+            | Self::CorruptVersion
+            | Self::VersionOverflow
+            | Self::GlobalSeqOverflow
+            | Self::EnvelopeCorrupt { .. } => ErrorProvenance::Store,
+        }
+    }
 }
 
 /// [`InMemoryStore`]'s `$all` resume position — its
@@ -227,6 +244,7 @@ pub struct InMemoryStore {
     version_checkpoints: InMemoryCheckpointStore<Vec<u8>, Version>,
     all_checkpoints: InMemoryCheckpointStore<Vec<u8>, InMemoryAllPos>,
     tables: Mutex<table::Tables>,
+    clock: Arc<dyn ClockSource>,
 }
 
 impl InMemoryStore {
@@ -248,7 +266,21 @@ impl InMemoryStore {
             version_checkpoints: InMemoryCheckpointStore::new(),
             all_checkpoints: InMemoryCheckpointStore::new(),
             tables: Mutex::new(table::Tables::default()),
+            clock: Arc::new(clock::SystemClock::default()),
         }
+    }
+
+    /// Replace the clock that decides when state-table rows expire. Each table
+    /// commit reads it once, under the table lock.
+    ///
+    /// The default is the system clock in UNIX milliseconds, held at its latest
+    /// reading while the system clock is set back. Pass a
+    /// [`ManualClock`](mnesis_store::table::ManualClock) to expire rows without
+    /// waiting.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn ClockSource>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The configured read / refill batch size.
@@ -461,7 +493,7 @@ fn inmemory_validation_err(
             actual,
         },
         AppendValidationError::VersionOverflow => {
-            AppendError::Store(InMemoryStoreError::VersionOverflow)
+            AppendError::from_store(InMemoryStoreError::VersionOverflow)
         }
     }
 }
@@ -481,7 +513,7 @@ impl Inner {
         expected_version: Option<Version>,
         envelopes: PendingBatch<'_>,
     ) -> Result<InMemoryAllPos, AppendError<InMemoryStoreError>> {
-        let current = self.stream_version(id).map_err(AppendError::Store)?;
+        let current = self.stream_version(id).map_err(AppendError::from_store)?;
         mnesis_store::store::validate_append_versions(
             current.map_or(0, Version::as_u64),
             expected_version,
@@ -504,12 +536,12 @@ impl Inner {
         for env in envelopes {
             rows.push((
                 seq,
-                encode_pending_to_frame(env).map_err(AppendError::Store)?,
+                encode_pending_to_frame(env).map_err(AppendError::from_store)?,
             ));
             last_assigned = seq;
             seq = seq
                 .next()
-                .ok_or(AppendError::Store(InMemoryStoreError::GlobalSeqOverflow))?;
+                .ok_or_else(|| AppendError::from_store(InMemoryStoreError::GlobalSeqOverflow))?;
         }
 
         // Commit — advance the counter, index by `$all` position, and store the
@@ -788,6 +820,28 @@ impl AtomicAppend for InMemoryStore {
             self.notifiers.wake(w.target.as_ref());
         }
         Ok(Some(last_assigned))
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    #[test]
+    fn unframeable_and_corrupt_variants_are_lasting_store_provenance() {
+        let unframeable = InMemoryStoreError::Wire(wire::WireError::FrameLengthOverflow {
+            header: 1,
+            padding: 0,
+            payload: usize::MAX,
+        });
+        assert_eq!(unframeable.provenance(), ErrorProvenance::Store);
+        for lasting in [
+            InMemoryStoreError::CorruptVersion,
+            InMemoryStoreError::VersionOverflow,
+            InMemoryStoreError::GlobalSeqOverflow,
+        ] {
+            assert_eq!(lasting.provenance(), ErrorProvenance::Store, "{lasting}");
+        }
     }
 }
 

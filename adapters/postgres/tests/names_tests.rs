@@ -5,6 +5,12 @@
     reason = "native query-name assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 use std::num::NonZeroU32;
 use std::ops::Bound;
 use std::time::Duration;
@@ -33,7 +39,7 @@ use mnesis_store::table::{
 };
 use mnesis_store::{PendingBatch, RawEventStore, StreamKey, pending_envelope};
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgConnectOptions;
 use tokio::task::yield_now;
 use tokio::time::timeout;
 
@@ -42,10 +48,10 @@ async fn fixture() -> Option<(PostgresStore, PgPool, PgPool)> {
 }
 
 async fn fixture_with_limits(limits: Limits) -> Option<(PostgresStore, PgPool, PgPool)> {
-    let address = std::env::var("DATABASE_URL").ok()?;
+    let address = database::url()?;
     let name = format!("pg9-query-names-{}", std::process::id());
     let options = address.parse::<PgConnectOptions>().unwrap();
-    let admin = PgPoolOptions::new()
+    let admin = limits::pool_options()
         .max_connections(2)
         .connect_with(options.clone())
         .await
@@ -53,7 +59,7 @@ async fn fixture_with_limits(limits: Limits) -> Option<(PostgresStore, PgPool, P
     PostgresStore::migrate(&admin).await.unwrap();
     sqlx::raw_sql("TRUNCATE mnesis.state_entries, mnesis.events, mnesis.snapshots, mnesis.checkpoints, mnesis.commands, mnesis.authorities, mnesis.inbox_policies, mnesis.keys RESTART IDENTITY; ALTER SEQUENCE mnesis.state_revision_seq RESTART WITH 1")
         .execute(&admin).await.unwrap();
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(2)
         .connect_with(options.application_name(&name))
         .await

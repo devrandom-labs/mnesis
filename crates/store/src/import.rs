@@ -647,7 +647,9 @@ where
                     reached: None,
                     got: first,
                 },
-                Err(AppendError::Store(error)) => return Err(ImportError::Store(error)),
+                Err(AppendError::NotApplied(error) | AppendError::Store(error)) => {
+                    return Err(ImportError::Store(error));
+                }
             },
         };
         reports.push(StreamReport {

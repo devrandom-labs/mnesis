@@ -129,6 +129,7 @@ pub(crate) mod subscription_cursor;
 pub mod table;
 #[cfg(all(test, feature = "subscription"))]
 pub(crate) mod test_support;
+mod unconfirmed;
 pub mod upcasting;
 pub mod value;
 #[cfg(feature = "subscription")]
@@ -162,8 +163,7 @@ pub use envelope::{
     EnvelopeError, ForDecodeError, PendingBatch, PendingBatchIter, PendingEnvelope,
     PersistedEnvelope, pending_envelope,
 };
-pub use error::LoadWithError;
-pub use error::{AppendError, StoreError};
+pub use error::{AppendError, ErrorProvenance, LoadWithError, RepositoryError, StoreError};
 pub use execute::{CommandRepository, ExecuteError, Execution};
 #[cfg(feature = "export")]
 pub use export::{EventExporter, StreamLister};
@@ -178,8 +178,8 @@ pub use mnesis::Version;
 pub use projection::{Positioned, Projection, ProjectionError, ProjectionStateError, Projector};
 pub use repository::{EventStore, Repository};
 pub use saga::{
-    ProjectedIntent, ProjectedIntents, ProjectedIntentsIntoIter, Reaction, SagaError,
-    SagaRepository,
+    CommittedReaction, ProjectedIntent, ProjectedIntents, ProjectedIntentsIntoIter, Reaction,
+    SagaError, SagaRepository,
 };
 #[cfg(feature = "snapshot")]
 pub use snapshot::Snapshotting;
@@ -198,13 +198,16 @@ pub use stream_id::StreamKey;
 pub use futures_core::Stream;
 #[cfg(feature = "subscription")]
 pub use subscription::Subscription;
+#[cfg(target_has_atomic = "64")]
+pub use table::ManualClock;
 pub use table::{
-    AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, ExpectedEntry, ExpiredCursor,
-    ExpiredPage, ExpiryTick, KeyCondition, MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS,
-    MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ScanLimit,
-    ScanLimitError, ScopedTableBatch, StateTableStore, TableBatch, TableBatchBuildError,
-    TableBatchBuilder, TableEntry, TableError, TableIdError, TableKey, TableKeyError,
-    TableMutation, TablePage, TableRange, TableRangeError, TableRejection, validate_table_id,
+    AtomicCheckpointError, AtomicProjectionStore, ClockSource, CommittedBatch, EntryExpiry,
+    EntryHead, ExpectedEntry, ExpiredCursor, ExpiredPage, ExpiryTick, KeyCondition, KeyConflict,
+    MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS, MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN,
+    MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ScanLimit, ScanLimitError, ScopedTableBatch,
+    StateTableStore, TableBatch, TableBatchBuildError, TableBatchBuilder, TableBatchesError,
+    TableEntry, TableError, TableIdError, TableKey, TableKeyError, TableMutation, TablePage,
+    TableRange, TableRangeError, TableRejection, check_all, check_all_at, validate_table_id,
 };
 pub use upcasting::{EventMorsel, TransformError};
 pub use value::{EventType, Metadata, Payload, SchemaVersion, ValueError};

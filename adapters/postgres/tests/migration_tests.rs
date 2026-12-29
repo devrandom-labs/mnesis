@@ -1,6 +1,12 @@
 //! Native schema rejection witnesses; fixtures always restore their mutation.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 mod support;
 
 use std::io::{Write, stderr};
@@ -15,7 +21,6 @@ use mnesis_store::envelope::{PendingBatch, PendingEnvelope, pending_envelope};
 use mnesis_store::{RawEventStore, StreamKey};
 use sqlx::PgPool;
 use sqlx::migrate::{Migrate, MigrateError};
-use sqlx::postgres::PgPoolOptions;
 use tokio::sync::Barrier;
 use tokio::task::yield_now;
 use tokio::time::timeout;
@@ -144,8 +149,8 @@ async fn excessive_migration_rows_reject_without_loading_the_backlog() {
 }
 
 async fn fixture() -> Option<PgPool> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    let pool = PgPool::connect(&url).await.unwrap();
+    let url = database::url()?;
+    let pool = limits::pool_options().connect(&url).await.unwrap();
     PostgresStore::migrate(&pool).await.unwrap();
     let _store = PostgresStore::from_pool(pool.clone()).await.unwrap();
     Some(pool)
@@ -228,8 +233,8 @@ async fn opening_rejects_a_wrong_optimistic_constraint_with_the_right_name() {
 }
 
 async fn clean() -> Option<PgPool> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    let pool = PgPool::connect(&url).await.unwrap();
+    let url = database::url()?;
+    let pool = limits::pool_options().connect(&url).await.unwrap();
     sqlx::raw_sql(
         "DROP SCHEMA IF EXISTS mnesis CASCADE; DROP SCHEMA IF EXISTS shadow CASCADE; \
          DO $$ BEGIN \
@@ -568,7 +573,7 @@ async fn caller_search_path_cannot_redirect_event_storage() {
         .as_ref()
         .clone()
         .options([("search_path", "shadow,public")]);
-    let backing = PgPoolOptions::new()
+    let backing = limits::pool_options()
         .max_connections(4)
         .connect_with(options)
         .await
@@ -628,7 +633,7 @@ async fn runtime_role_reads_and_appends_without_schema_creation_rights() {
         .as_ref()
         .clone()
         .username("mnesis_pg4_runtime");
-    let runtime = PgPoolOptions::new()
+    let runtime = limits::pool_options()
         .max_connections(4)
         .connect_with(options)
         .await
@@ -782,7 +787,7 @@ async fn opening_a_prepared_database_does_not_require_writes() {
         .as_ref()
         .clone()
         .options([("default_transaction_read_only", "on")]);
-    let readonly = PgPoolOptions::new()
+    let readonly = limits::pool_options()
         .max_connections(4)
         .connect_with(options)
         .await

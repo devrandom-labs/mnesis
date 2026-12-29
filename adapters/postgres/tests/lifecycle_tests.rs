@@ -3,6 +3,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
 #![allow(clippy::missing_panics_doc, reason = "test assertions")]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 mod support;
 
 use std::pin::pin;
@@ -13,7 +19,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use mnesis::Version;
-use mnesis_postgres::{PostgresError, PostgresStore};
+use mnesis_postgres::{PostgresError, PostgresSessionLimits, PostgresStore};
 use mnesis_store::envelope::{PendingBatch, pending_envelope};
 use mnesis_store::wake::{WakeRegistration, WakeSource};
 use mnesis_store::{RawEventStore, Step, Store, StreamKey, Subscription};
@@ -24,12 +30,12 @@ use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
 async fn pool(name: &str, capacity: u32) -> Option<PgPool> {
-    let url = std::env::var("DATABASE_URL").ok()?;
+    let url = database::url()?;
     let options = PgConnectOptions::from_str(&url)
         .unwrap()
         .application_name(name);
     Some(
-        PgPoolOptions::new()
+        limits::pool_options()
             .max_connections(capacity)
             .connect_with(options)
             .await
@@ -102,16 +108,19 @@ fn options(phase: watch::Receiver<Availability>, failures: &Arc<AtomicUsize>) ->
     let reconnect_phase = phase.clone();
     let reconnect_failures = Arc::clone(failures);
     let acquire_failures = Arc::clone(failures);
-    PgPoolOptions::new()
+    limits::pool_options()
         .max_connections(2)
         .acquire_timeout(Duration::from_millis(100))
         .before_acquire(move |_, _| {
             let outcome = connect(*phase.borrow(), &acquire_failures).map(|()| true);
             Box::pin(async move { outcome })
         })
-        .after_connect(move |_, _| {
+        .after_connect(move |connection, _| {
             let outcome = connect(*reconnect_phase.borrow(), &reconnect_failures);
-            Box::pin(async move { outcome })
+            Box::pin(async move {
+                outcome?;
+                PostgresSessionLimits::standard().apply(connection).await
+            })
         })
 }
 
@@ -180,7 +189,7 @@ async fn listener_subscription_failure_recovers_after_the_acquired_backend_dies(
         .as_ref()
         .clone()
         .application_name("mnesis-listen-failure");
-    let backing = PgPoolOptions::new()
+    let backing = limits::pool_options()
         .max_connections(3)
         .before_acquire(move |connection, _| {
             let status = *phase.borrow();

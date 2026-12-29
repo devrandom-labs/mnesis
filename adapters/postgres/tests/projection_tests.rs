@@ -7,6 +7,12 @@
     reason = "native projection assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 use futures::TryStreamExt;
 use mnesis_postgres::PostgresStore;
 use mnesis_store::checkpoint::{
@@ -24,8 +30,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 mod projection;
 
 async fn fixture() -> Option<PostgresStore> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let url = database::url()?;
+    let pool = limits::pool_options().connect(&url).await.unwrap();
     sqlx::raw_sql("DROP SCHEMA IF EXISTS mnesis CASCADE; DROP VIEW IF EXISTS public.events")
         .execute(&pool)
         .await

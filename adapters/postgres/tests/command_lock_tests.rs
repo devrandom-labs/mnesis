@@ -7,6 +7,12 @@
     reason = "database test assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 use bytes::Bytes;
 use mnesis::Version;
 use mnesis_postgres::{History, PgAllPos, PostgresStore};
@@ -91,7 +97,8 @@ async fn waiter(pool: &PgPool, blocker: i32, event: &str) -> i32 {
 }
 
 async fn session(options: PgConnectOptions, search_path: &str) -> PgPool {
-    let pool = PgPool::connect_with(options.options([("search_path", search_path)]))
+    let pool = limits::pool_options()
+        .connect_with(options.options([("search_path", search_path)]))
         .await
         .unwrap();
     let configured: String = sqlx::query_scalar("SHOW search_path")
@@ -103,7 +110,7 @@ async fn session(options: PgConnectOptions, search_path: &str) -> PgPool {
 }
 
 async fn assert_guard(writer: Writer) {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
+    let Some(url) = database::url() else {
         return;
     };
     let application = format!("mnesis-guard-{}-{writer:?}", std::process::id());
@@ -191,7 +198,7 @@ const KEY: CommandKey = CommandKey {
 };
 
 async fn policy_stores(label: &str) -> Option<(PgPool, PostgresStore, PostgresStore)> {
-    let url = std::env::var("DATABASE_URL").ok()?;
+    let url = database::url()?;
     let options: PgConnectOptions = url.parse().unwrap();
     let tagged = options.application_name(&format!("mnesis-policy-{label}-{}", std::process::id()));
     let pool = session(tagged.clone(), "pg_catalog,mnesis").await;

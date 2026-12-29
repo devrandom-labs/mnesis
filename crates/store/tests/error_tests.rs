@@ -1,13 +1,13 @@
-//! Unit tests for `StoreError` Display output and `source()` chain.
+//! Unit tests for `RepositoryError` Display output and `source()` chain.
 
 #![allow(clippy::unwrap_used, reason = "tests")]
 
 use mnesis::{ErrorId, KernelError, Version};
 use mnesis_store::conflict::ConflictPredicate;
-use mnesis_store::{LoadWithError, StoreError};
+use mnesis_store::{LoadWithError, RepositoryError};
 
-/// Concrete `StoreError` for tests: adapter = `std::io::Error`, codec = `std::io::Error`.
-type TestStoreError = StoreError<std::io::Error, std::io::Error, std::io::Error>;
+/// Concrete `RepositoryError` for tests: adapter = `std::io::Error`, codec = `std::io::Error`.
+type TestStoreError = RepositoryError<std::io::Error, std::io::Error, std::io::Error>;
 
 /// Concrete `LoadWithError` for tests: same as `TestStoreError` plus a
 /// user-supplied upcaster error type.
@@ -20,7 +20,7 @@ fn label(s: &str) -> ErrorId {
 
 #[test]
 fn conflict_display_contains_stream_id_and_versions() {
-    let err: TestStoreError = StoreError::Conflict {
+    let err: TestStoreError = RepositoryError::Conflict {
         stream_id: label("order-42"),
         expected: Version::new(3),
         actual: Version::new(5),
@@ -39,7 +39,7 @@ fn conflict_display_contains_stream_id_and_versions() {
 
 #[test]
 fn is_conflict_true_only_for_conflict_variant() {
-    let conflict: TestStoreError = StoreError::Conflict {
+    let conflict: TestStoreError = RepositoryError::Conflict {
         stream_id: label("order-42"),
         expected: Version::new(3),
         actual: Version::new(5),
@@ -49,28 +49,28 @@ fn is_conflict_true_only_for_conflict_variant() {
         "Conflict variant must be a conflict"
     );
 
-    let not_found: TestStoreError = StoreError::StreamNotFound {
+    let not_found: TestStoreError = RepositoryError::StreamNotFound {
         stream_id: label("user-99"),
     };
     assert!(!not_found.is_conflict(), "StreamNotFound is not a conflict");
 
-    let decode: TestStoreError = StoreError::Decode(std::io::Error::new(
+    let decode: TestStoreError = RepositoryError::Decode(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         "bad bytes",
     ));
     assert!(!decode.is_conflict(), "Decode is not a conflict");
 
-    let overflow: TestStoreError = StoreError::VersionOverflow;
+    let overflow: TestStoreError = RepositoryError::VersionOverflow;
     assert!(!overflow.is_conflict(), "VersionOverflow is not a conflict");
 }
 
 #[test]
 fn conflict_predicate_trait_impl_tracks_variant() {
     // `is_conflict_true_only_for_conflict_variant` calls the INHERENT
-    // `StoreError::is_conflict` (const fn), which wins method resolution — so the
+    // `RepositoryError::is_conflict` (const fn), which wins method resolution — so the
     // `ConflictPredicate` trait impl (the seam error wrappers delegate through)
     // is never exercised there. Call it via UFCS to pin the trait method itself.
-    let conflict: TestStoreError = StoreError::Conflict {
+    let conflict: TestStoreError = RepositoryError::Conflict {
         stream_id: label("order-42"),
         expected: Version::new(3),
         actual: Version::new(5),
@@ -80,7 +80,7 @@ fn conflict_predicate_trait_impl_tracks_variant() {
         "trait impl must report Conflict as a conflict"
     );
 
-    let not_found: TestStoreError = StoreError::StreamNotFound {
+    let not_found: TestStoreError = RepositoryError::StreamNotFound {
         stream_id: label("user-99"),
     };
     assert!(
@@ -91,7 +91,7 @@ fn conflict_predicate_trait_impl_tracks_variant() {
 
 #[test]
 fn stream_not_found_display_contains_stream_id() {
-    let err: TestStoreError = StoreError::StreamNotFound {
+    let err: TestStoreError = RepositoryError::StreamNotFound {
         stream_id: label("user-99"),
     };
     let msg = format!("{err}");
@@ -107,7 +107,7 @@ fn stream_not_found_display_contains_stream_id() {
 #[test]
 fn encode_display_contains_inner_message() {
     let inner = std::io::Error::new(std::io::ErrorKind::InvalidData, "bad json");
-    let err: TestStoreError = StoreError::Encode(inner);
+    let err: TestStoreError = RepositoryError::Encode(inner);
     let msg = format!("{err}");
     assert!(msg.contains("encode"), "should mention encode");
     assert!(msg.contains("bad json"), "should contain inner message");
@@ -124,7 +124,7 @@ fn encode_display_contains_inner_message() {
 #[test]
 fn decode_display_contains_inner_message() {
     let inner = std::io::Error::new(std::io::ErrorKind::InvalidData, "bad json");
-    let err: TestStoreError = StoreError::Decode(inner);
+    let err: TestStoreError = RepositoryError::Decode(inner);
     let msg = format!("{err}");
     assert!(msg.contains("decode"), "should mention decode");
     assert!(msg.contains("bad json"), "should contain inner message");
@@ -141,7 +141,7 @@ fn decode_display_contains_inner_message() {
 #[test]
 fn adapter_display_contains_inner_message() {
     let inner = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "db offline");
-    let err: TestStoreError = StoreError::Adapter(inner);
+    let err: TestStoreError = RepositoryError::Adapter(inner);
     let msg = format!("{err}");
     assert!(msg.contains("adapter"), "should mention adapter");
     assert!(msg.contains("db offline"), "should contain inner message");
@@ -162,7 +162,7 @@ fn kernel_error_converts_to_store_error() {
         actual: Version::new(2).unwrap(),
     };
     let store_err: TestStoreError = kernel_err.into();
-    assert!(matches!(store_err, StoreError::Kernel(_)));
+    assert!(matches!(store_err, RepositoryError::Kernel(_)));
     let msg = format!("{store_err}");
     assert!(msg.contains("kernel"), "should mention kernel");
     assert!(msg.contains("mismatch"), "should mention mismatch");
@@ -199,7 +199,7 @@ fn load_with_upcast_display_contains_inner_message() {
 fn conflict_display_truncates_overlong_stream_id_with_ellipsis() {
     // 100 bytes of input against ErrorId's 64-byte cap.
     let long = "s".repeat(100);
-    let err: TestStoreError = StoreError::Conflict {
+    let err: TestStoreError = RepositoryError::Conflict {
         stream_id: ErrorId::from_display(&long),
         expected: Version::new(3),
         actual: Version::new(5),
@@ -227,7 +227,7 @@ fn conflict_display_truncates_overlong_stream_id_with_ellipsis() {
 #[test]
 fn stream_not_found_display_truncates_overlong_stream_id_with_ellipsis() {
     let long = "u".repeat(200);
-    let err: TestStoreError = StoreError::StreamNotFound {
+    let err: TestStoreError = RepositoryError::StreamNotFound {
         stream_id: ErrorId::from_display(&long),
     };
     let msg = format!("{err}");
@@ -244,17 +244,17 @@ fn stream_not_found_display_truncates_overlong_stream_id_with_ellipsis() {
 
 #[test]
 fn load_with_store_variant_wraps_store_error() {
-    // The `#[from] StoreError` impl lets `?` promote a StoreError into
+    // The `#[from] RepositoryError` impl lets `?` promote a RepositoryError into
     // LoadWithError inside a load_with body.
     let inner = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "db offline");
-    let store_err: TestStoreError = StoreError::Adapter(inner);
+    let store_err: TestStoreError = RepositoryError::Adapter(inner);
     let load_err: TestLoadWithError = store_err.into();
     let msg = format!("{load_err}");
     assert!(
         msg.contains("db offline"),
         "Store variant should forward source"
     );
-    // Source chain: LoadWithError -> StoreError -> io::Error
+    // Source chain: LoadWithError -> RepositoryError -> io::Error
     let source = std::error::Error::source(&load_err);
     assert!(source.is_some(), "Store variant should have a source");
 }

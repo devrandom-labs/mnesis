@@ -10,13 +10,15 @@
 
 use core::future::Future;
 
+use crate::error::StoreError;
+
 /// A live wake source. `register` returns a handle that keeps wake-routing
 /// alive for a target (a stream, or `$all` when `stream` is `None`).
 pub trait WakeSource: Send + Sync + 'static {
     /// Handle keeping wake-routing alive; dropped when the subscription ends.
     type Registration: WakeRegistration;
     /// Failure to register (e.g. a subscriber-count overflow).
-    type Error: core::error::Error + Send + Sync + 'static;
+    type Error: StoreError;
 
     /// Register interest in `stream` (`None` = `$all`).
     ///

@@ -7,12 +7,18 @@
     reason = "native assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 use mnesis::Version;
 use mnesis_postgres::{Limits, PostgresError, PostgresStore};
 use mnesis_store::state::{CodecSnapshotStore, EveryNEvents, Hydrated, SnapshotStore};
-use mnesis_store::{JsonCodec, Repository, Snapshotting, Store, StoreError, StreamKey};
+use mnesis_store::{JsonCodec, Repository, RepositoryError, Snapshotting, Store, StreamKey};
 use mnesis_test_domains::{Counter, CounterEvent, CounterState, TestId};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgConnectOptions;
 use std::borrow::Cow;
 use std::io::{Write, stderr, stdout};
 use std::num::{NonZeroU32, NonZeroU64};
@@ -32,7 +38,7 @@ const ACK: &str = "MNESIS_POSTGRES_SNAPSHOT_ACK";
 
 #[tokio::test]
 async fn suppressed_snapshot_writes_fail_without_changing_cache_or_creating_keys() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (store, pool) = fixture().await;
@@ -96,13 +102,13 @@ async fn suppressed_snapshot_writes_fail_without_changing_cache_or_creating_keys
 
 #[tokio::test]
 async fn runtime_role_writes_cache_without_mutating_keys_events_or_schema() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (_store, pool) = fixture().await;
     sqlx::raw_sql("DROP ROLE IF EXISTS mnesis_snapshot_writer; CREATE ROLE mnesis_snapshot_writer LOGIN; GRANT USAGE ON SCHEMA mnesis TO mnesis_snapshot_writer; GRANT SELECT ON mnesis._sqlx_migrations, mnesis.history, mnesis.events TO mnesis_snapshot_writer; GRANT SELECT, INSERT ON mnesis.keys TO mnesis_snapshot_writer; GRANT USAGE ON SEQUENCE mnesis.keys_number_seq TO mnesis_snapshot_writer; GRANT SELECT, INSERT, UPDATE ON mnesis.snapshots TO mnesis_snapshot_writer")
         .execute(&pool).await.unwrap();
-    let runtime = PgPoolOptions::new()
+    let runtime = limits::pool_options()
         .max_connections(4)
         .connect_with(
             pool.connect_options()
@@ -176,7 +182,7 @@ async fn runtime_role_writes_cache_without_mutating_keys_events_or_schema() {
 
 #[tokio::test]
 async fn runtime_open_rejects_missing_reference_nullable_state_and_unlogged_cache() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (_store, pool) = fixture().await;
@@ -207,7 +213,7 @@ async fn runtime_open_rejects_missing_reference_nullable_state_and_unlogged_cach
 
 #[tokio::test]
 async fn acknowledged_cache_pair_survives_client_process_termination() {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
+    let Some(url) = database::url() else {
         return;
     };
     let id = StreamKey::from_slice(b"crashed-cache\0");
@@ -247,7 +253,7 @@ async fn acknowledged_cache_pair_survives_client_process_termination() {
 
 #[tokio::test]
 async fn real_snapshotting_repository_skips_the_cached_prefix() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (raw, pool) = fixture().await;
@@ -289,7 +295,7 @@ async fn real_snapshotting_repository_skips_the_cached_prefix() {
     let cached = repository.load(id.clone()).await;
     sqlx::query("UPDATE mnesis.events SET payload = $1 WHERE stream_id = (SELECT number FROM mnesis.keys WHERE value = $2) AND version = 1")
         .bind(original).bind(id.as_ref()).execute(&pool).await.unwrap();
-    assert!(matches!(uncached, Err(StoreError::Decode(_))));
+    assert!(matches!(uncached, Err(RepositoryError::Decode(_))));
     let loaded = cached.unwrap();
     assert_eq!(loaded.version(), Version::new(3));
     assert_eq!(loaded.state().unwrap().value, 3);
@@ -297,7 +303,7 @@ async fn real_snapshotting_repository_skips_the_cached_prefix() {
 
 #[tokio::test]
 async fn stale_cache_and_rejected_replacement_do_not_change_committed_aggregate_history() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (raw, pool) = fixture().await;
@@ -380,7 +386,7 @@ async fn stale_cache_and_rejected_replacement_do_not_change_committed_aggregate_
 
 #[tokio::test]
 async fn stale_and_oversized_snapshot_reads_do_not_allocate_the_stored_body() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (store, pool) = fixture().await;
@@ -444,7 +450,7 @@ async fn fixture() -> (PostgresStore, sqlx::PgPool) {
         .parse::<PgConnectOptions>()
         .unwrap()
         .application_name(&format!("mnesis_snapshot_{}", std::process::id()));
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(8)
         .connect_with(options)
         .await
@@ -459,7 +465,7 @@ async fn fixture() -> (PostgresStore, sqlx::PgPool) {
 
 #[tokio::test]
 async fn reopen_preserves_unsigned_extremes_and_unconditional_cache_replacement() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (store, pool) = fixture().await;
@@ -500,7 +506,7 @@ async fn reopen_preserves_unsigned_extremes_and_unconditional_cache_replacement(
 
 #[tokio::test]
 async fn byte_ceiling_precedes_storage_and_stale_bodies_are_not_fetched() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (store, pool) = fixture().await;
@@ -564,7 +570,7 @@ async fn byte_ceiling_precedes_storage_and_stale_bodies_are_not_fetched() {
 
 #[tokio::test]
 async fn corrupt_position_is_an_error_even_when_the_requested_schema_is_stale() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (store, pool) = fixture().await;
@@ -585,7 +591,7 @@ async fn corrupt_position_is_an_error_even_when_the_requested_schema_is_stale() 
 
 #[tokio::test]
 async fn concurrent_hydration_sees_complete_old_or_new_pairs() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (store, pool) = fixture().await;
@@ -655,5 +661,5 @@ mnesis_store_testing::conformance_snapshot! {
     factory: fixture,
     positions: (Version::new(5).unwrap(), Version::new(9).unwrap()),
     extremes: (Version::INITIAL, Version::new(u64::MAX).unwrap()),
-    skip_unless: || std::env::var("DATABASE_URL").is_ok(),
+    gate: || mnesis_store_testing::env_gate("DATABASE_URL", "MNESIS_REQUIRE_DATABASE"),
 }

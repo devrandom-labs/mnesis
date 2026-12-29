@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use futures::TryStreamExt;
-use mnesis_postgres::{PostgresError, PostgresStore};
+use mnesis_postgres::{PostgresError, PostgresSessionLimits, PostgresStore};
 use mnesis_store::RawEventStore;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use thiserror::Error;
@@ -32,6 +32,9 @@ async fn read() -> Result<(), ExampleError> {
     let pool = PgPoolOptions::new()
         .max_connections(8)
         .acquire_timeout(Duration::from_secs(5))
+        .after_connect(|connection, _metadata| {
+            Box::pin(PostgresSessionLimits::standard().apply(connection))
+        })
         .connect_with(options)
         .await?;
     let store = PostgresStore::from_pool(pool.clone())

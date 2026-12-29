@@ -29,13 +29,13 @@
 
 use mnesis::{ErrorId, Version};
 use mnesis_inmemory::InMemoryStoreError;
-use mnesis_store::AppendError;
 use mnesis_store::PendingBatch;
 use mnesis_store::StreamKey;
 use mnesis_store::envelope::{PendingEnvelope, PersistedEnvelope};
-use mnesis_store::error::StoreError;
+use mnesis_store::error::RepositoryError;
 use mnesis_store::pending_envelope;
 use mnesis_store::store::RawEventStore;
+use mnesis_store::{AppendError, ErrorProvenance, StoreError};
 use std::collections::HashMap;
 use tokio::sync::Mutex;
 
@@ -57,8 +57,8 @@ fn build_persisted(version: Version, event_type: &str, payload: &[u8]) -> Persis
     .expect("test fixture envelope")
 }
 
-/// Concrete `StoreError` for tests using `InMemoryStore` with no codec/upcaster.
-type TestStoreError = StoreError<InMemoryStoreError, std::io::Error, std::io::Error>;
+/// Concrete `RepositoryError` for tests using `InMemoryStore` with no codec/upcaster.
+type TestStoreError = RepositoryError<InMemoryStoreError, std::io::Error, std::io::Error>;
 
 fn label(s: &str) -> ErrorId {
     ErrorId::from_display(&s)
@@ -91,6 +91,14 @@ struct ProbeStream {
 enum ProbeError {
     #[error("conflict")]
     Conflict,
+}
+
+impl StoreError for ProbeError {
+    fn provenance(&self) -> ErrorProvenance {
+        match self {
+            Self::Conflict => ErrorProvenance::Store,
+        }
+    }
 }
 
 impl futures::Stream for ProbeStream {
@@ -393,31 +401,31 @@ fn bug_probe_persisted_envelope_public_constructor() {
 // BUG HUNT 5: SECURITY — ERROR INFO LEAKAGE, MEMORY, SIZES
 // ============================================================================
 
-// BUG PROBE: StoreError size — is it growing beyond what's stack-safe?
+// BUG PROBE: RepositoryError size — is it growing beyond what's stack-safe?
 #[test]
 fn bug_probe_store_error_size_regression() {
     let size = std::mem::size_of::<TestStoreError>();
     // With concrete type params and ArrayString<64>, the size will be different
     // than the old Box<dyn Error> approach. Track for regression.
-    println!("StoreError size: {size} bytes");
+    println!("RepositoryError size: {size} bytes");
 
     // With ArrayString<64> fields and concrete error types, the enum
     // is larger per-variant than the old Box<dyn Error> approach, but
     // entirely stack-allocated (no heap on error paths).
     assert!(
         size <= 256,
-        "StoreError grew to {size} bytes — investigate!"
+        "RepositoryError grew to {size} bytes — investigate!"
     );
 }
 
-// BUG PROBE: What happens with VERY long stream_id in StoreError?
+// BUG PROBE: What happens with VERY long stream_id in RepositoryError?
 // ArrayString<64> truncates silently — does it do so safely?
 #[test]
 fn bug_probe_stream_label_truncation() {
     // ArrayString<64> will only hold up to 64 bytes.
     // Use Id::to_label() which truncates at char boundary.
     let short_id = label("test-stream");
-    let err: TestStoreError = StoreError::StreamNotFound {
+    let err: TestStoreError = RepositoryError::StreamNotFound {
         stream_id: short_id,
     };
     let msg = err.to_string();
@@ -426,19 +434,19 @@ fn bug_probe_stream_label_truncation() {
 }
 
 // BUG PROBE: Error source chain — does wrapping preserve the source error
-// through StoreError::Codec/Adapter with concrete types?
+// through RepositoryError::Codec/Adapter with concrete types?
 #[test]
 fn bug_probe_error_source_chain_preserved() {
     use std::error::Error;
 
     let inner = std::io::Error::other("database connection refused");
-    let _store_err: TestStoreError = StoreError::Adapter(InMemoryStoreError::CorruptVersion);
+    let _store_err: TestStoreError = RepositoryError::Adapter(InMemoryStoreError::CorruptVersion);
 
     // Source chain should work with concrete types
     // InMemoryStoreError::CorruptVersion has no source, so source is None.
     // Test with an error type that does have source:
-    let io_store_err: StoreError<std::io::Error, std::io::Error, std::io::Error> =
-        StoreError::Adapter(inner);
+    let io_store_err: RepositoryError<std::io::Error, std::io::Error, std::io::Error> =
+        RepositoryError::Adapter(inner);
     let source = io_store_err.source().expect("should have source");
     assert!(
         source.to_string().contains("database connection refused"),

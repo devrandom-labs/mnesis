@@ -463,6 +463,8 @@
                 runHook preCheck
                 export DATABASE_URL="postgres:///$PGDATABASE?host=$PGHOST&user=$PGUSER"
                 test -n "$DATABASE_URL"
+                # A suite that would skip without the database fails instead.
+                export MNESIS_REQUIRE_DATABASE=1
                 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc 'SELECT 1'
                 set -o pipefail
                 cargo-nextest nextest run --no-tests=fail --test-threads=1 \

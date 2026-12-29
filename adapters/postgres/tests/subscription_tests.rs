@@ -3,6 +3,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
 #![allow(clippy::missing_panics_doc, reason = "test assertions")]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 mod support;
 
 use std::pin::pin;
@@ -16,12 +22,11 @@ use mnesis_store::store::RawEventStore;
 use mnesis_store::wake::{WakeRegistration, WakeSource};
 use mnesis_store::{Step, Store, StreamKey, Subscription};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
 use tokio::time::timeout;
 
 async fn fresh() -> Option<(Store<PostgresStore>, PgPool)> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    let pool = PgPoolOptions::new()
+    let url = database::url()?;
+    let pool = limits::pool_options()
         .max_connections(8)
         .connect(&url)
         .await

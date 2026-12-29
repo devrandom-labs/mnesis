@@ -10,7 +10,8 @@ use mnesis_store::checkpoint::{
 };
 use mnesis_store::state::{AfterEventTypes, CodecSnapshotStore};
 use mnesis_store::{
-    Decoded, JsonCodec, Projection, ProjectionError, ProjectionStateError, Projector, StreamKey,
+    Decoded, ErrorProvenance, JsonCodec, Projection, ProjectionError, ProjectionStateError,
+    Projector, StoreError, StreamKey,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -280,6 +281,17 @@ enum Fault {
     PendingAfter,
 }
 
+/// A storage failure whose outcome the caller cannot know.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct InjectedError(#[from] std::io::Error);
+
+impl StoreError for InjectedError {
+    fn provenance(&self) -> ErrorProvenance {
+        ErrorProvenance::Store
+    }
+}
+
 // All storage is delegated to the real adapter. These two seams deliberately
 // fail/suspend immediately before or after its atomic checkpoint operation.
 struct FaultStore<'a> {
@@ -288,7 +300,7 @@ struct FaultStore<'a> {
     entered: AtomicBool,
 }
 impl CheckpointStore<Vec<u8>, Version> for FaultStore<'_> {
-    type Error = std::io::Error;
+    type Error = InjectedError;
 
     async fn hydrate_checkpoint(
         &self,
@@ -313,13 +325,13 @@ impl CheckpointStore<Vec<u8>, Version> for FaultStore<'_> {
                 .map_err(|error| match error {
                     CheckpointError::Store(never) => match never {},
                     CheckpointError::Rejected(rejection) => CheckpointError::Rejected(rejection),
-                    other => CheckpointError::Store(std::io::Error::other(other)),
+                    other => CheckpointError::Store(std::io::Error::other(other).into()),
                 })?;
         }
         self.entered.store(true, Ordering::SeqCst);
         match self.fault {
-            Fault::ErrorBefore | Fault::ErrorAfter => Err(CheckpointError::Store(
-                std::io::Error::other("injected checkpoint error"),
+            Fault::ErrorBefore | Fault::ErrorAfter => Err(CheckpointError::from_store(
+                std::io::Error::other("injected checkpoint error").into(),
             )),
             Fault::PendingBefore | Fault::PendingAfter => core::future::pending().await,
         }

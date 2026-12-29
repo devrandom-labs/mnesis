@@ -23,7 +23,9 @@ use mnesis_command::{
     Cause, CodecError, CommandProcessor, Error, Limits, Request, Shutdown, Worker,
 };
 use mnesis_inmemory::InMemoryStore;
-use mnesis_store::{PendingBatch, RawEventStore, Store, StoreError, StreamKey, pending_envelope};
+use mnesis_store::{
+    PendingBatch, RawEventStore, RepositoryError, Store, StreamKey, pending_envelope,
+};
 use serde::{Deserialize, Serialize};
 use tower::{Service, ServiceExt};
 
@@ -101,7 +103,7 @@ async fn record_byte_failure_does_not_spend_a_valid_request_identity() {
     let exceeded = processor.submit(input.clone()).await;
     assert!(
         matches!(exceeded, Err(Error::Failed(cause)) if matches!(&*cause,
-        Cause::Store(StoreError::Encode(CodecError::Bytes { source: Some(error) }))
+        Cause::Store(RepositoryError::Encode(CodecError::Bytes { source: Some(error) }))
             if error.io_error_kind() == Some(ErrorKind::WriteZero)))
     );
     assert_eq!(records(store.raw()).await, Vec::<serde_json::Value>::new());
@@ -440,7 +442,7 @@ async fn an_aborted_worker_returns_the_exact_unresolved_request_for_resumption()
     reason = "report an unexpected structured error in this negative test"
 )]
 async fn a_lost_commit_response_preserves_the_source_and_original_acceptance() {
-    type Stored = mnesis_store::StoreError<
+    type Stored = mnesis_store::RepositoryError<
         faults::FaultError<<InMemoryStore as RawEventStore>::Error>,
         CodecError,
         CodecError,
@@ -465,7 +467,7 @@ async fn a_lost_commit_response_preserves_the_source_and_original_acceptance() {
     let typed: Stored = retained;
     assert!(matches!(
         typed,
-        mnesis_store::StoreError::Adapter(faults::FaultError::Lost)
+        mnesis_store::RepositoryError::Adapter(faults::FaultError::Lost)
     ));
     let raw = records(&store.raw().inner).await;
     assert_eq!(raw.len(), 1);
@@ -1351,7 +1353,7 @@ async fn history_capacity_preserves_old_receipts_and_typed_kernel_failures() {
     let failure = processor.read().await;
     assert!(
         matches!(failure, Err(Error::Failed(cause)) if matches!(*cause,
-        Cause::Store(StoreError::Kernel(KernelError::RehydrationLimitExceeded { max:4096 }))))
+        Cause::Store(RepositoryError::Kernel(KernelError::RehydrationLimitExceeded { max:4096 }))))
     );
     assert_eq!(records(store.raw()).await, unsupported);
     processor.stop();

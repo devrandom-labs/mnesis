@@ -6,6 +6,12 @@
     reason = "native listing assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -17,7 +23,7 @@ use mnesis_postgres::{Limits, PostgresError, PostgresStore};
 use mnesis_store::export::StreamLister;
 use mnesis_store::{BatchSize, PendingBatch, RawEventStore, StreamKey, pending_envelope};
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgConnectOptions;
 use tokio::sync::{Barrier, oneshot};
 use tokio::task::yield_now;
 use tokio::time::{Duration, timeout};
@@ -27,12 +33,12 @@ mod memory;
 mod support;
 
 async fn fixture(limits: Limits) -> Option<(PostgresStore, PgPool)> {
-    let url = std::env::var("DATABASE_URL").ok()?;
+    let url = database::url()?;
     let name = format!("mnesis-listing-{}", std::process::id());
     let options = PgConnectOptions::from_str(&url)
         .unwrap()
         .application_name(&name);
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(2)
         .connect_with(options)
         .await
@@ -93,7 +99,7 @@ async fn shadowed(statement: &'static str) {
         .await
         .unwrap();
     sqlx::raw_sql(statement).execute(&pool).await.unwrap();
-    let runtime = PgPoolOptions::new()
+    let runtime = limits::pool_options()
         .max_connections(4)
         .connect_with(
             pool.connect_options()
@@ -189,7 +195,7 @@ async fn listing_freezes_event_presence_before_first_poll_and_releases_pool_leas
     let late = support::key(&pool, b"late").await;
     let original = StreamKey::from_slice(b"original");
     append(&store, &original, None).await;
-    let writer = PgPoolOptions::new()
+    let writer = limits::pool_options()
         .max_connections(1)
         .connect_with(pool.connect_options().as_ref().clone())
         .await
@@ -263,7 +269,7 @@ async fn an_unrelated_held_transaction_does_not_hide_committed_streams() {
     let Some((store, pool)) = fixture(Limits::default()).await else {
         return;
     };
-    let other = PgPoolOptions::new()
+    let other = limits::pool_options()
         .max_connections(1)
         .connect_with(pool.connect_options().as_ref().clone())
         .await

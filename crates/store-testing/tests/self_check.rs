@@ -41,6 +41,11 @@ mnesis_store_testing::conformance_state_table! {
     factory: || async { (InMemoryStore::new(), ()) },
 }
 
+mnesis_store_testing::conformance_table_batches! {
+    factory: || async { (InMemoryStore::new(), ()) },
+    positions: (InMemoryAllPos::new(5).unwrap(), InMemoryAllPos::new(9).unwrap()),
+}
+
 mnesis_store_testing::conformance_atomic_projection! {
     factory: || async { (InMemoryStore::new(), ()) },
     positions: (InMemoryAllPos::new(5).unwrap(), InMemoryAllPos::new(9).unwrap()),
@@ -60,3 +65,6 @@ mod inbox;
 
 #[path = "self_check/table.rs"]
 mod table;
+
+#[path = "self_check/certainty.rs"]
+mod certainty;

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use mnesis::ErrorId;
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandReceipt,
-    CommandWrite, GuardedCommit, GuardedWrite, Policy, PolicyChange, PolicyInbox, PolicyRead,
-    PolicyRevision, PolicyValue, RecordedCommand, Recording,
+    CommandWrite, GuardedCommit, GuardedWrite, InboxError, Policy, PolicyChange, PolicyInbox,
+    PolicyRead, PolicyRevision, PolicyValue, RecordedCommand, Recording,
 };
 use mnesis_store::{AppendError, StreamKey};
 
@@ -88,7 +88,9 @@ impl Inner {
                 version: Some(events.last().version()),
             }
         } else {
-            let actual = self.stream_version(stream).map_err(AppendError::Store)?;
+            let actual = self
+                .stream_version(stream)
+                .map_err(AppendError::from_store)?;
             if actual != write.expected {
                 return Err(AppendError::Conflict {
                     stream_id: ErrorId::from_display(stream),
@@ -133,7 +135,7 @@ impl Inner {
             return self
                 .read_policy(stream, Some(write.key))
                 .map(GuardedCommit::StalePolicy)
-                .map_err(AppendError::Store);
+                .map_err(AppendError::from_store);
         }
         let current = self.inbox.epochs.get(stream).copied();
         if current != Some(write.epoch) {
@@ -141,7 +143,9 @@ impl Inner {
                 current,
             }));
         }
-        let actual = self.stream_version(stream).map_err(AppendError::Store)?;
+        let actual = self
+            .stream_version(stream)
+            .map_err(AppendError::from_store)?;
         if actual < write.expected {
             return Ok(GuardedCommit::HeadRegressed { actual });
         }
@@ -190,7 +194,7 @@ impl CommandInbox for InMemoryStore {
         &self,
         stream: &StreamKey,
         expected: Option<NonZeroU64>,
-    ) -> Result<AuthorityChange, InMemoryStoreError> {
+    ) -> Result<AuthorityChange, InboxError<InMemoryStoreError>> {
         let mut guard = self.inner.lock().await;
         let change = AuthorityChange::compare(guard.inbox.epochs.get(stream).copied(), expected);
         if let AuthorityChange::Advanced(epoch) = change {
@@ -204,7 +208,7 @@ impl CommandInbox for InMemoryStore {
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> Result<CommandLookup<InMemoryAllPos>, InMemoryStoreError> {
+    ) -> Result<CommandLookup<InMemoryAllPos>, InboxError<InMemoryStoreError>> {
         Ok(self.inner.lock().await.inbox.lookup(stream, key))
     }
 
@@ -224,8 +228,9 @@ impl PolicyInbox for InMemoryStore {
         &self,
         stream: &StreamKey,
         key: Option<CommandKey>,
-    ) -> Result<PolicyRead<InMemoryAllPos>, InMemoryStoreError> {
-        self.inner.lock().await.read_policy(stream, key)
+    ) -> Result<PolicyRead<InMemoryAllPos>, InboxError<InMemoryStoreError>> {
+        let read = self.inner.lock().await.read_policy(stream, key);
+        read.map_err(InboxError::from_store)
     }
 
     async fn compare_policy(
@@ -233,7 +238,7 @@ impl PolicyInbox for InMemoryStore {
         stream: &StreamKey,
         expected: Option<PolicyRevision>,
         value: PolicyValue,
-    ) -> Result<PolicyChange, InMemoryStoreError> {
+    ) -> Result<PolicyChange, InboxError<InMemoryStoreError>> {
         let mut guard = self.inner.lock().await;
         let current = guard
             .inbox

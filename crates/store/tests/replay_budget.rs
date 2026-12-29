@@ -124,7 +124,7 @@ async fn snapshot_tail_limit_is_independent_of_the_snapshot_boundary() {
     writer.save(&mut root, &one).await.unwrap();
     assert!(matches!(
         reader.load(id).await,
-        Err(mnesis_store::StoreError::Kernel(
+        Err(mnesis_store::RepositoryError::Kernel(
             KernelError::RehydrationLimitExceeded { max: 2 }
         ))
     ));

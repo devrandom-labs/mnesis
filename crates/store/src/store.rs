@@ -4,7 +4,7 @@ use core::future::Future;
 use mnesis::{ErrorId, Version};
 
 use crate::envelope::{PendingBatch, PersistedEnvelope};
-use crate::error::{AppendError, AppendValidationError};
+use crate::error::{AppendError, AppendValidationError, StoreError};
 use crate::stream::EventStream;
 use crate::stream_id::StreamKey;
 
@@ -115,7 +115,7 @@ impl<S> Clone for Store<S> {
 /// calls this trait after encoding events into `PendingEnvelope`.
 pub trait RawEventStore: Send + Sync {
     /// The error type for store operations.
-    type Error: core::error::Error + Send + Sync + 'static;
+    type Error: StoreError;
 
     /// The stream type for reading events.
     ///

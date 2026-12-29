@@ -297,7 +297,7 @@ where
         let hydrated = checkpoint_store
             .hydrate_checkpoint(&id, schema_version)
             .await
-            .map_err(CheckpointError::Store)?;
+            .map_err(CheckpointError::from_store)?;
         let (state, checkpoint, revision, rebuilt_from) = match (mode, hydrated) {
             (
                 CheckpointMode::Advance,

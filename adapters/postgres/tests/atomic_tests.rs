@@ -7,6 +7,12 @@
     reason = "native test assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 use futures::TryStreamExt;
 use mnesis::Version;
 use mnesis_postgres::PostgresStore;
@@ -16,7 +22,7 @@ use mnesis_store::import::{
     ImportError, PlannedAppend, StreamOutcome, StreamReport,
 };
 use mnesis_store::{PendingBatch, RawEventStore, Store, StreamKey};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgConnectOptions;
 use tokio::time::{Duration, timeout};
 
 #[path = "support/sections.rs"]
@@ -24,7 +30,7 @@ mod sections;
 
 #[tokio::test]
 async fn import_policies_preserve_final_conflict_and_exact_partial_reports() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     for policy in [Atomicity::WholeChunk, Atomicity::PerStream] {
@@ -82,7 +88,7 @@ async fn import_policies_preserve_final_conflict_and_exact_partial_reports() {
 
 #[tokio::test]
 async fn import_corrupt_prefix_reports_exact_persisted_progress() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (raw, pool) = fixture().await;
@@ -147,7 +153,7 @@ async fn import_corrupt_prefix_reports_exact_persisted_progress() {
 
 #[tokio::test]
 async fn import_duplicate_routes_reject_before_any_catalog_or_event_write() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (raw, pool) = fixture().await;
@@ -176,7 +182,7 @@ async fn import_duplicate_routes_reject_before_any_catalog_or_event_write() {
 
 #[tokio::test]
 async fn import_storage_error_preserves_only_previous_per_stream_transactions() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     for policy in [Atomicity::WholeChunk, Atomicity::PerStream] {
@@ -223,7 +229,7 @@ async fn fixture() -> (PostgresStore, sqlx::PgPool) {
         .parse::<PgConnectOptions>()
         .unwrap()
         .application_name(&format!("mnesis_atomic_{}", std::process::id()));
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(8)
         .connect_with(options)
         .await
@@ -256,7 +262,7 @@ fn run(id: &str) -> PlannedAppend {
 
 #[tokio::test]
 async fn reopen_preserves_every_run_and_the_highest_position() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (store, pool) = fixture().await;
@@ -300,7 +306,7 @@ async fn reopen_preserves_every_run_and_the_highest_position() {
 
 #[tokio::test]
 async fn rejected_final_insert_rolls_back_all_events_and_new_keys() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (store, pool) = fixture().await;
@@ -339,7 +345,7 @@ async fn rejected_final_insert_rolls_back_all_events_and_new_keys() {
 
 #[tokio::test]
 async fn readers_cannot_observe_the_staged_prefix() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (store, pool) = fixture().await;
@@ -416,7 +422,7 @@ async fn readers_cannot_observe_the_staged_prefix() {
 
 #[tokio::test]
 async fn invalid_requests_are_rejected_before_a_closed_pool_is_touched() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (original, pool) = fixture().await;
@@ -460,12 +466,12 @@ async fn invalid_requests_are_rejected_before_a_closed_pool_is_touched() {
 
 mnesis_store_testing::conformance_atomic_append! {
     factory: fixture,
-    skip_unless: || std::env::var("DATABASE_URL").is_ok(),
+    gate: || mnesis_store_testing::env_gate("DATABASE_URL", "MNESIS_REQUIRE_DATABASE"),
 }
 
 #[tokio::test]
 async fn missing_expected_head_cannot_create_a_version_gap_or_commit_a_prefix() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (store, pool) = fixture().await;
@@ -510,7 +516,7 @@ async fn missing_expected_head_cannot_create_a_version_gap_or_commit_a_prefix() 
 
 #[tokio::test]
 async fn unrelated_unique_failure_on_an_existing_head_is_not_a_conflict() {
-    if std::env::var("DATABASE_URL").is_err() {
+    if database::url().is_none() {
         return;
     }
     let (store, pool) = fixture().await;

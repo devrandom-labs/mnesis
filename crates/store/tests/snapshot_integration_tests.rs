@@ -25,8 +25,8 @@ fn sv2() -> NonZeroU32 {
 
 use mnesis::*;
 use mnesis_inmemory::{InMemorySnapshotStore, InMemoryStore};
-use mnesis_store::Store;
 use mnesis_store::state::{AfterEventTypes, EveryNEvents, Hydrated, PersistTrigger, SnapshotStore};
+use mnesis_store::{ErrorProvenance, Store, StoreError};
 use mnesis_store::{Repository, Snapshotting};
 use mnesis_test_domains::Counter;
 use mnesis_test_domains::CounterEvent;
@@ -607,21 +607,29 @@ async fn defensive_snapshot_codec_error_falls_back_to_full_replay() {
     assert_eq!(loaded.version(), Some(Version::new(1).unwrap()));
 }
 
+/// A storage failure whose outcome the caller cannot know.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct InjectedError(#[from] std::io::Error);
+
+impl StoreError for InjectedError {
+    fn provenance(&self) -> ErrorProvenance {
+        ErrorProvenance::Store
+    }
+}
+
 #[tokio::test]
 async fn defensive_snapshot_store_load_error_falls_back_to_full_replay() {
     // A snapshot store that always errors on hydrate
     struct ErrorStore;
     impl SnapshotStore<CounterState, Version> for ErrorStore {
-        type Error = std::io::Error;
+        type Error = InjectedError;
         async fn hydrate(
             &self,
             _id: &impl mnesis::Id,
             _schema_version: NonZeroU32,
         ) -> Result<Hydrated<CounterState, Version>, Self::Error> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "disk on fire",
-            ))
+            Err(std::io::Error::other("disk on fire").into())
         }
         async fn commit(
             &self,
@@ -674,7 +682,7 @@ async fn defensive_snapshot_save_failure_does_not_fail_event_save() {
     // A snapshot store that always errors on commit
     struct SaveErrorStore;
     impl SnapshotStore<CounterState, Version> for SaveErrorStore {
-        type Error = std::io::Error;
+        type Error = InjectedError;
         async fn hydrate(
             &self,
             _id: &impl mnesis::Id,
@@ -689,10 +697,7 @@ async fn defensive_snapshot_save_failure_does_not_fail_event_save() {
             _position: Version,
             _state: &CounterState,
         ) -> Result<(), Self::Error> {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "snapshot write failed",
-            ))
+            Err(std::io::Error::other("snapshot write failed").into())
         }
     }
 
@@ -938,7 +943,7 @@ async fn ceiling_snapshot_hits_preserve_state_and_stale_schema_still_replays() {
         if expected_version == u64::MAX {
             assert!(matches!(
                 reader.save(&mut loaded, &one).await,
-                Err(mnesis_store::StoreError::VersionOverflow)
+                Err(mnesis_store::RepositoryError::VersionOverflow)
             ));
             assert_eq!(loaded.state().unwrap().value, 123);
             assert_eq!(loaded.version(), Version::new(u64::MAX));

@@ -5,6 +5,12 @@
     reason = "native restore assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 #[cfg(all(feature = "projection", feature = "snapshot"))]
 use std::io::{Write, stderr};
 use std::process::Command;
@@ -44,7 +50,6 @@ use mnesis_store::{Repository, Store};
 #[cfg(all(feature = "projection", feature = "snapshot"))]
 use mnesis_test_domains::{Counter as AggregateCounter, CounterEvent, TestId};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
 use tokio::sync::Barrier;
 
 use cluster::Cluster;
@@ -150,7 +155,7 @@ async fn context(pool: &PgPool) -> (i64, i64) {
 }
 
 async fn migrated(cluster: &Cluster) -> (PostgresStore, PgPool) {
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(6)
         .connect(&cluster.url())
         .await
@@ -193,11 +198,11 @@ const fn checkpoint(
 
 #[tokio::test]
 async fn copied_future_transactions_reject_before_global_history_can_be_used() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let source = Cluster::start();
-    let pool = PgPoolOptions::new()
+    let pool = limits::pool_options()
         .max_connections(4)
         .connect(&source.url())
         .await
@@ -221,7 +226,7 @@ async fn copied_future_transactions_reject_before_global_history_can_be_used() {
         .await
         .unwrap();
     let target = Cluster::start();
-    let target_pool = PgPoolOptions::new()
+    let target_pool = limits::pool_options()
         .max_connections(4)
         .connect(&target.url())
         .await
@@ -266,7 +271,7 @@ async fn assert_future_boundary(pool: &PgPool) {
 
 #[tokio::test]
 async fn foreign_resume_and_checkpoint_positions_reject_before_pool_acquisition() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let cluster = Cluster::start();
@@ -304,7 +309,7 @@ async fn foreign_resume_and_checkpoint_positions_reject_before_pool_acquisition(
 
 #[tokio::test]
 async fn copied_native_database_bindings_reject_without_repair() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let source = Cluster::start();
@@ -338,7 +343,7 @@ async fn copied_native_database_bindings_reject_without_repair() {
 
 #[tokio::test]
 async fn committed_transactions_above_an_unrelated_xmin_still_open() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let cluster = Cluster::start();
@@ -376,7 +381,7 @@ async fn committed_transactions_above_an_unrelated_xmin_still_open() {
 #[cfg(all(feature = "projection", feature = "snapshot"))]
 #[tokio::test]
 async fn physical_backup_preserves_history_state_and_metadata_and_can_advance() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let source = Cluster::start();
@@ -408,7 +413,7 @@ async fn physical_backup_preserves_history_state_and_metadata_and_can_advance() 
     source.halt();
     drop(source);
     target.boot();
-    let restored_pool = PgPoolOptions::new()
+    let restored_pool = limits::pool_options()
         .max_connections(4)
         .connect(&target.url())
         .await
@@ -455,7 +460,7 @@ async fn physical_backup_preserves_history_state_and_metadata_and_can_advance() 
 #[cfg(all(feature = "projection", feature = "snapshot"))]
 #[tokio::test]
 async fn physical_operator_drill_restarts_the_saved_projection_and_advances() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let source = Cluster::start();
@@ -486,7 +491,7 @@ async fn physical_operator_drill_restarts_the_saved_projection_and_advances() {
     source.halt();
     let recovery = Instant::now();
     target.boot();
-    let target_pool = PgPoolOptions::new()
+    let target_pool = limits::pool_options()
         .max_connections(8)
         .connect(&target.url())
         .await
@@ -524,7 +529,7 @@ async fn physical_operator_drill_restarts_the_saved_projection_and_advances() {
 #[cfg(all(feature = "projection", feature = "snapshot"))]
 #[tokio::test]
 async fn physical_manifest_rejects_corrupt_and_missing_files_before_boot() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let source = Cluster::start();

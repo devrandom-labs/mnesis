@@ -70,17 +70,17 @@ impl Recorder for Recording {
     fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
     fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
-        Counter::from_arc(Arc::clone(
+        Counter::from_arc(Arc::<AtomicU64>::clone(
             self.0.counters.lock().entry(key.clone()).or_default(),
         ))
     }
     fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
-        Gauge::from_arc(Arc::clone(
+        Gauge::from_arc(Arc::<AtomicU64>::clone(
             self.0.gauges.lock().entry(key.clone()).or_default(),
         ))
     }
     fn register_histogram(&self, key: &Key, _: &Metadata<'_>) -> Histogram {
-        Histogram::from_arc(Arc::clone(
+        Histogram::from_arc(Arc::<Samples>::clone(
             self.0.histograms.lock().entry(key.clone()).or_default(),
         ))
     }

@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use futures::FutureExt;
 use mnesis::{DomainEvent, Id, Message, Version, version};
 use mnesis_inmemory::{InMemoryAllPos, InMemoryCheckpointStore};
-use mnesis_store::StreamKey;
 use mnesis_store::checkpoint::{
     CheckpointError, CheckpointHydrated, CheckpointMode, CheckpointRejection, CheckpointStore,
     CheckpointWrite,
@@ -27,6 +26,7 @@ use mnesis_store::checkpoint::{
 use mnesis_store::decoded::Decoded;
 use mnesis_store::projection::{Projection, ProjectionError, ProjectionStateError, Projector};
 use mnesis_store::state::{AfterEventTypes, EveryNEvents, PersistTrigger};
+use mnesis_store::{ErrorProvenance, StoreError, StreamKey};
 use tokio::sync::Barrier;
 
 // ── fixtures ────────────────────────────────────────────────────────────────
@@ -283,11 +283,22 @@ impl<'a, Pos> FailingCheckpointStore<'a, Pos> {
     }
 }
 
+/// A storage failure whose outcome the caller cannot know.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct InjectedError(#[from] std::io::Error);
+
+impl StoreError for InjectedError {
+    fn provenance(&self) -> ErrorProvenance {
+        ErrorProvenance::Store
+    }
+}
+
 impl<Pos> CheckpointStore<FoldState, Pos> for FailingCheckpointStore<'_, Pos>
 where
     Pos: Copy + Ord + Send + Sync + 'static,
 {
-    type Error = std::io::Error;
+    type Error = InjectedError;
 
     async fn hydrate_checkpoint(
         &self,
@@ -306,9 +317,9 @@ where
         write: CheckpointWrite<'_, FoldState, Pos>,
     ) -> Result<NonZeroU64, CheckpointError<Self::Error>> {
         if self.fail_commits.load(Ordering::SeqCst) {
-            return Err(CheckpointError::Store(std::io::Error::other(
-                "injected checkpoint commit failure",
-            )));
+            return Err(CheckpointError::from_store(
+                std::io::Error::other("injected checkpoint commit failure").into(),
+            ));
         }
         self.backing
             .commit_checkpoint(id, write)
@@ -316,7 +327,7 @@ where
             .map_err(|err| match err {
                 CheckpointError::Store(never) => match never {},
                 CheckpointError::Rejected(rejection) => CheckpointError::Rejected(rejection),
-                other => CheckpointError::Store(std::io::Error::other(other)),
+                other => CheckpointError::Store(std::io::Error::other(other).into()),
             })
     }
 }

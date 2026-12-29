@@ -5,6 +5,12 @@
     reason = "native durability assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 #[path = "support/cluster.rs"]
 mod cluster;
 
@@ -28,13 +34,15 @@ use mnesis_store::import::{AtomicAppend, AtomicAppendError, PlannedAppend};
 #[cfg(feature = "snapshot")]
 use mnesis_store::state::{Hydrated, SnapshotStore};
 #[cfg(feature = "projection")]
-use mnesis_store::table::{AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch};
+use mnesis_store::table::{
+    AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch, TableBatchesError,
+};
 use mnesis_store::table::{StateTableStore, TableBatch, TableError, TableKey};
 use mnesis_store::{
     AppendError, PendingBatch, PendingEnvelope, RawEventStore, StreamKey, pending_envelope,
 };
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tokio::task::yield_now;
 use tokio::time::timeout;
 
@@ -44,11 +52,11 @@ const PORT: u16 = 55436;
 
 #[tokio::test]
 async fn asynchronous_connection_settings_reject_before_runtime_open() {
-    let Ok(address) = std::env::var("DATABASE_URL") else {
+    let Some(address) = database::url() else {
         return;
     };
     let options = address.parse::<PgConnectOptions>().unwrap();
-    let healthy = PgPoolOptions::new()
+    let healthy = limits::pool_options()
         .max_connections(4)
         .connect_with(options.clone().options([("synchronous_commit", "on")]))
         .await
@@ -61,7 +69,7 @@ async fn asynchronous_connection_settings_reject_before_runtime_open() {
     assert_eq!(enabled, "on");
     let control = PostgresStore::from_pool(healthy.clone()).await.unwrap();
     drop(control);
-    let asynchronous = PgPoolOptions::new()
+    let asynchronous = limits::pool_options()
         .max_connections(4)
         .connect_with(options.options([("synchronous_commit", "off")]))
         .await
@@ -103,13 +111,13 @@ fn rejected(error: &PostgresError) {
 
 impl Fixture {
     async fn replaced() -> Option<Self> {
-        let address = std::env::var("DATABASE_URL").ok()?;
+        let address = database::url()?;
         let name = format!("pg8-durability-{}", std::process::id());
         let options = address
             .parse::<PgConnectOptions>()
             .unwrap()
             .options([("synchronous_commit", "on")]);
-        let admin = PgPoolOptions::new()
+        let admin = limits::pool_options()
             .max_connections(2)
             .connect_with(options.clone())
             .await
@@ -118,7 +126,7 @@ impl Fixture {
         sqlx::raw_sql("TRUNCATE mnesis.state_entries, mnesis.events, mnesis.snapshots, mnesis.checkpoints, mnesis.commands, mnesis.authorities, mnesis.inbox_policies, mnesis.keys RESTART IDENTITY; ALTER SEQUENCE mnesis.state_revision_seq RESTART WITH 1")
             .execute(&admin).await.unwrap();
         let runtime_options = options.application_name(&name);
-        let pool = PgPoolOptions::new()
+        let pool = limits::pool_options()
             .max_connections(2)
             .connect_with(runtime_options.clone())
             .await
@@ -328,7 +336,7 @@ async fn replacement_connection_cannot_acknowledge_an_asynchronous_atomic_projec
         )
         .await;
     assert!(
-        matches!(&result, Err(AtomicCheckpointError::Store(PostgresError::Durability { setting })) if setting.to_string() == "synchronous_commit"),
+        matches!(&result, Err(AtomicCheckpointError::Tables(TableBatchesError::Store(PostgresError::Durability { setting }))) if setting.to_string() == "synchronous_commit"),
         "{result:?}"
     );
     fixture.unchanged().await;
@@ -444,7 +452,7 @@ fn launch(cluster: &Cluster, settings: &str) {
 }
 
 async fn native_pool(cluster: &Cluster) -> PgPool {
-    PgPoolOptions::new()
+    limits::pool_options()
         .max_connections(4)
         .connect_with(
             PgConnectOptions::new_without_pgpass()
@@ -460,7 +468,7 @@ async fn native_pool(cluster: &Cluster) -> PgPool {
 
 #[tokio::test]
 async fn unsafe_server_settings_reject_runtime_and_migration_without_repair() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     for setting in ["fsync", "full_page_writes"] {
@@ -578,7 +586,7 @@ fn crash(server: &Cluster) {
 
 #[tokio::test]
 async fn immediate_primary_restart_recovers_acknowledged_events_and_saved_state() {
-    if std::env::var_os("DATABASE_URL").is_none() {
+    if database::url().is_none() {
         return;
     }
     let server = Cluster::initialize();

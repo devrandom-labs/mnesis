@@ -9,7 +9,7 @@
 )]
 
 use core::error::Error as _;
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::ops::Bound;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -23,12 +23,13 @@ use mnesis_store::checkpoint::{
 use mnesis_store::envelope::pending_envelope;
 use mnesis_store::store::{AllWatermarkStore, Store};
 use mnesis_store::table::{
-    AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, ExpectedEntry, ExpiredCursor,
-    ExpiryTick, KeyCondition, MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS,
-    MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ScanLimit,
-    ScanLimitError, ScopedTableBatch, StateTableStore, TableBatch, TableBatchBuildError,
-    TableBatchBuilder, TableError, TableIdError, TableKey, TableKeyError, TableMutation,
-    TableRange, TableRangeError, TableRejection, validate_table_id,
+    AtomicCheckpointError, AtomicProjectionStore, ClockSource, CommittedBatch, EntryExpiry,
+    EntryHead, ExpectedEntry, ExpiredCursor, ExpiryTick, KeyCondition, KeyConflict,
+    MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS, MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN,
+    MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ManualClock, ScanLimit, ScanLimitError,
+    ScopedTableBatch, StateTableStore, TableBatch, TableBatchBuildError, TableBatchBuilder,
+    TableBatchesError, TableError, TableIdError, TableKey, TableKeyError, TableMutation,
+    TableRange, TableRangeError, TableRejection, check_all, check_all_at, validate_table_id,
 };
 use mnesis_store::{PendingBatch, StreamKey};
 use proptest::prelude::*;
@@ -421,7 +422,7 @@ fn table_batch_preserves_declaration_order_and_error_chains() {
             TableMutation::Put {
                 key: k1.clone(),
                 value: Bytes::from_static(b"v"),
-                expires_at: Some(ExpiryTick::from_raw(9)),
+                expiry: Some(EntryExpiry::AtTick(ExpiryTick::from_raw(9))),
             },
             TableMutation::Delete { key: k2 },
             TableMutation::DeleteRange {
@@ -431,19 +432,23 @@ fn table_batch_preserves_declaration_order_and_error_chains() {
     );
 
     let rej = TableRejection::Conflict {
-        key: k1,
-        expected: ExpectedEntry::Absent,
-        actual: Some(NonZeroU64::MIN),
+        first: KeyConflict {
+            key: k1,
+            expected: ExpectedEntry::Absent,
+            actual: Some(NonZeroU64::MIN),
+        },
+        rest: Vec::new(),
     };
     let tbl_err: TableError<TableRangeError> = TableError::from(rej);
     assert!(tbl_err.to_string().contains("state table key conflict"));
     let store_err: TableError<TableRangeError> = TableError::Store(TableRangeError);
     assert!(store_err.source().is_some());
 
-    let atomic_tbl: AtomicCheckpointError<TableRangeError> = AtomicCheckpointError::TableRejected {
+    let atomic_tbl: AtomicCheckpointError<TableRangeError> = TableBatchesError::TableRejected {
         table: StreamKey::from_slice(b"orders"),
         rejection: TableRejection::RevisionOverflow,
-    };
+    }
+    .into();
     assert!(atomic_tbl.source().is_some());
     assert!(
         atomic_tbl
@@ -452,7 +457,7 @@ fn table_batch_preserves_declaration_order_and_error_chains() {
     );
 
     let atomic_store: AtomicCheckpointError<TableRangeError> =
-        AtomicCheckpointError::Store(TableRangeError);
+        TableBatchesError::Store(TableRangeError).into();
     assert!(atomic_store.source().is_some());
     let atomic_ckpt: AtomicCheckpointError<TableRangeError> =
         AtomicCheckpointError::from(CheckpointRejection::RevisionOverflow);
@@ -461,6 +466,185 @@ fn table_batch_preserves_declaration_order_and_error_chains() {
             .to_string()
             .contains("checkpoint revision overflow")
     );
+}
+
+#[test]
+fn store_expiry_precondition_uses_the_store_reading_at_an_inclusive_boundary() {
+    let condition = KeyCondition {
+        key: TableKey::try_from_slice(b"k").unwrap(),
+        expected: ExpectedEntry::AbsentOrStoreExpired,
+    };
+    let row = |expires_at: Option<u64>| {
+        Some(EntryHead {
+            revision: NonZeroU64::MIN,
+            expires_at: expires_at.map(ExpiryTick::from_raw),
+        })
+    };
+    let refused = Err(KeyConflict {
+        key: condition.key.clone(),
+        expected: ExpectedEntry::AbsentOrStoreExpired,
+        actual: Some(NonZeroU64::MIN),
+    });
+    let max = u64::MAX;
+    for (actual, now, holds) in [
+        (None, 0, true),
+        (row(None), max, false),
+        (row(Some(0)), 0, true),
+        (row(Some(1)), 0, false),
+        (row(Some(1)), 1, true),
+        (row(Some(10)), 9, false),
+        (row(Some(10)), 11, true),
+        (row(Some(max)), max - 1, false),
+        (row(Some(max)), max, true),
+    ] {
+        let expected = if holds { Ok(()) } else { refused.clone() };
+        let store_now = ExpiryTick::from_raw(now);
+        assert_eq!(
+            condition.check_at(actual, store_now),
+            expected,
+            "{actual:?} at {now}"
+        );
+        assert_eq!(
+            check_all_at(std::slice::from_ref(&condition), store_now, |_| {
+                Ok::<_, TableRejection>(actual)
+            })
+            .is_ok(),
+            holds
+        );
+    }
+
+    // Without a store clock, only a row that expired at tick 0 counts as dead.
+    let live = row(Some(1));
+    assert_eq!(condition.check(live), refused);
+    assert!(check_all(&[condition], |_| Ok::<_, TableRejection>(live)).is_err());
+}
+
+#[test]
+fn expiry_resolves_against_the_store_clock_and_never_wraps() {
+    let at = ExpiryTick::from_raw;
+    let ttl = |ms| NonZeroU64::new(ms).unwrap();
+    assert_eq!(EntryExpiry::from(at(7)), EntryExpiry::AtTick(at(7)));
+    for raw in [0, 1, u64::MAX - 1, u64::MAX] {
+        assert_eq!(
+            EntryExpiry::AtTick(at(raw)).resolve(at(u64::MAX)),
+            Ok(at(raw))
+        );
+    }
+    for (now, ms, expires_at) in [
+        (0, 1, 1),
+        (1_000, 250, 1_250),
+        (0, u64::MAX, u64::MAX),
+        (u64::MAX - 1, 1, u64::MAX),
+    ] {
+        assert_eq!(
+            EntryExpiry::AfterMs(ttl(ms)).resolve(at(now)),
+            Ok(at(expires_at))
+        );
+    }
+    for (now, ms) in [(1, u64::MAX), (u64::MAX, 1)] {
+        let overflow = TableRejection::ExpiryOverflow {
+            store_now: at(now),
+            ttl_ms: ttl(ms),
+        };
+        assert_eq!(
+            EntryExpiry::AfterMs(ttl(ms)).resolve(at(now)),
+            Err(overflow.clone())
+        );
+        assert_eq!(
+            overflow.to_string(),
+            format!("state table expiry overflowed: {ms} ms after store tick {now}")
+        );
+        assert_eq!(overflow.conflicts().count(), 0);
+    }
+}
+
+#[test]
+fn builder_records_either_kind_of_expiry() {
+    let key = TableKey::try_from_slice(b"k").unwrap();
+    let tick = ExpiryTick::from_raw(9);
+    let after = EntryExpiry::AfterMs(NonZeroU64::MIN);
+    let mut builder = TableBatch::builder();
+    builder
+        .put(key.clone(), Bytes::new(), None)
+        .put(key.clone(), Bytes::new(), Some(tick))
+        .put_expiring(key.clone(), Bytes::new(), tick.into())
+        .put_expiring(key.clone(), Bytes::new(), after);
+    let put = |expiry| TableMutation::Put {
+        key: key.clone(),
+        value: Bytes::new(),
+        expiry,
+    };
+    assert_eq!(
+        builder.build().unwrap().mutations(),
+        [
+            put(None),
+            put(Some(EntryExpiry::AtTick(tick))),
+            put(Some(EntryExpiry::AtTick(tick))),
+            put(Some(after)),
+        ]
+    );
+}
+
+#[test]
+fn manual_clock_moves_only_when_told_and_stops_at_the_last_tick() {
+    let clock = ManualClock::new(5);
+    assert_eq!(clock.now_tick(), ExpiryTick::from_raw(5));
+    assert_eq!(clock.advance_ms(0), ExpiryTick::from_raw(5));
+    assert_eq!(clock.advance_ms(10), ExpiryTick::from_raw(15));
+    assert_eq!(clock.now_tick(), ExpiryTick::from_raw(15));
+    clock.set_ms(u64::MAX - 1);
+    assert_eq!(clock.advance_ms(1), ExpiryTick::from_raw(u64::MAX));
+    assert_eq!(clock.advance_ms(1), ExpiryTick::from_raw(u64::MAX));
+    assert_eq!(clock.now_tick(), ExpiryTick::from_raw(u64::MAX));
+    clock.set_ms(0);
+    assert_eq!(clock.now_tick(), ExpiryTick::from_raw(0));
+}
+
+#[test]
+fn precondition_holds_exactly_for_its_row_states() {
+    let key = TableKey::try_from_slice(b"k").unwrap();
+    let head = |revision, expires_at: Option<u64>| {
+        Some(EntryHead {
+            revision: NonZeroU64::new(revision).unwrap(),
+            expires_at: expires_at.map(ExpiryTick::from_raw),
+        })
+    };
+    let states = [None, head(1, None), head(2, Some(10))];
+    let claim = |tick| ExpectedEntry::AbsentOrExpired(ExpiryTick::from_raw(tick));
+    let cases = [
+        (ExpectedEntry::Absent, [true, false, false]),
+        (ExpectedEntry::Present, [false, true, true]),
+        (
+            ExpectedEntry::Revision(NonZeroU64::MIN),
+            [false, true, false],
+        ),
+        (claim(0), [true, false, false]),
+        (claim(9), [true, false, false]),
+        (claim(10), [true, false, true]),
+        (claim(u64::MAX), [true, false, true]),
+    ];
+    for (expected, holds) in cases {
+        let condition = KeyCondition {
+            key: key.clone(),
+            expected,
+        };
+        for (actual, held) in states.into_iter().zip(holds) {
+            let outcome = if held {
+                Ok(())
+            } else {
+                Err(KeyConflict {
+                    key: key.clone(),
+                    expected,
+                    actual: actual.map(|row| row.revision),
+                })
+            };
+            assert_eq!(
+                condition.check(actual),
+                outcome,
+                "{expected:?} on {actual:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -550,7 +734,30 @@ where
     assert_eq!(expired.entries.len(), 1);
     assert_eq!(expired.entries[0].key, key);
 
+    verify_batches_delegation(handle).await;
     verify_atomic_and_watermark_delegation(handle).await;
+}
+
+async fn verify_batches_delegation<H: StateTableStore>(handle: &H) {
+    // The default would answer `None`, so this also proves the call is forwarded.
+    assert_eq!(handle.point_lock_keys(), Some(NonZeroUsize::MAX));
+    let tables = [b"batches-one", b"batches-two"].map(|name| StreamKey::from_slice(name));
+    let key = TableKey::try_from_slice(b"row").unwrap();
+    let mut put = TableBatch::builder();
+    put.put(key.clone(), Bytes::from_static(b"v"), None);
+    let batch = put.build().unwrap();
+    let committed = handle
+        .commit_table_batches(&tables.each_ref().map(|table| ScopedTableBatch {
+            table,
+            batch: &batch,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(committed.len(), 2);
+    for (table, result) in tables.iter().zip(committed) {
+        let row = handle.get_entry(table, &key).await.unwrap().unwrap();
+        assert_eq!(result.last_revision, Some(row.revision));
+    }
 }
 
 async fn verify_atomic_and_watermark_delegation<H>(handle: &H)

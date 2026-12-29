@@ -12,7 +12,7 @@ use mnesis::{
     Aggregate, AggregateState, DomainEvent, EventOf, Events, Handle, KernelError, Message, Version,
     events,
 };
-use mnesis_store::{Decode, Encode, PersistedEnvelope, StoreError};
+use mnesis_store::{Decode, Encode, PersistedEnvelope, RepositoryError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -179,7 +179,7 @@ pub enum Cause<D, E> {
     Rejected(#[source] D),
     /// The original typed repository failure.
     #[error("store operation failed: {0}")]
-    Store(#[source] StoreError<E, CodecError, CodecError>),
+    Store(#[source] RepositoryError<E, CodecError, CodecError>),
     /// The original kernel failure, with its execution phase held by the outcome.
     #[error("aggregate integrity failed: {0}")]
     Kernel(#[source] KernelError),

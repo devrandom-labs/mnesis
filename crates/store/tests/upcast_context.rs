@@ -10,7 +10,7 @@ use mnesis::Version;
 use mnesis_inmemory::InMemoryStore;
 use mnesis_store::{
     Decode, Encode, EventMorsel, LoadWithError, PendingBatch, PersistedEnvelope, RawEventStore,
-    SchemaVersion, Store, StoreError, StreamKey, pending_envelope,
+    RepositoryError, SchemaVersion, Store, StreamKey, pending_envelope,
 };
 use mnesis_test_domains::{Counter, CounterEvent, TestId};
 use parking_lot::Mutex;
@@ -246,7 +246,7 @@ async fn invalid_transformed_type_is_a_synthesis_error_before_decode() {
         .await;
     assert!(matches!(
         result,
-        Err(LoadWithError::Store(StoreError::EnvelopeSynthesis(_)))
+        Err(LoadWithError::Store(RepositoryError::EnvelopeSynthesis(_)))
     ));
     assert!(decoded.lock().is_empty());
 }

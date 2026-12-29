@@ -73,14 +73,17 @@ exclusive read bounds, conflict rejection with nothing landing, catch-up→live
 ordering, lost-wakeup defense — and this crate pins it as **runnable checks**:
 the four rule-7 category modules (`sequence`, `boundary`, `linearizability`,
 `lifecycle`) plus two opt-in capability modules (`atomic` behind
-`atomic-append`, `snapshot` behind `snapshot`). Four macros invoke it —
+`atomic-append`, `snapshot` behind `snapshot`). These macros invoke it —
 `conformance!` (the core matrix), `conformance_atomic_append!`,
 `conformance_snapshot!` (takes `positions`/`extremes` sample pairs),
-`conformance_lifecycle!` (`open`/`reopen` closures, persistent adapters only) —
+`conformance_lifecycle!` (`open`/`reopen` closures, persistent adapters only),
+`conformance_state_table!`, `conformance_table_batches!` and
+`conformance_commit_certainty!` (`open`/`close`/`reopen`) —
 each generating one named `#[tokio::test]` per check over a shared **factory
 contract**: `|| async { (store, guard) }`, fresh store per test, the guard
-(e.g. `TempDir`, or `()`) keeping backing resources alive; `skip_unless:` gates
-environment-dependent adapters (postgres without `DATABASE_URL`). The crate
+(e.g. `TempDir`, or `()`) keeping backing resources alive; `gate:` skips
+environment-dependent adapters (postgres without `DATABASE_URL`), and panics
+instead when `MNESIS_REQUIRE_DATABASE` is set, as CI does. The crate
 docs carry the **writing-a-store-adapter guide** (what you implement, the
 append/read/wake contracts, running the kit, pinned contract notes), proven by
 the toy-adapter acceptance test (`tests/toy_adapter.rs`): a HashMap
@@ -146,6 +149,18 @@ with retained provenance; see [backup format](docs/backup-format.md).
 See [store README](crates/store/README.md) and the trait docs for limits,
 subscription cancellation/wake protocols, codec and persistence requirements.
 
+`StoreError::provenance()` is the one place an adapter says what a failure
+proves. `NotApplied` means nothing was written and the cause can pass by itself;
+every other failure is `Store`, including an unknown commit outcome. The error
+enums are built with `from_store`, so variant and provenance cannot disagree. Do
+not widen an adapter's `NotApplied` list without a test on the real error.
+
+`StateTableStore::commit_table_batches` is a required method: a looping default
+would compile and not be atomic. Preconditions are decided only by
+`KeyCondition::check_at` / `check_all_at`; adapters supply the rows' heads and one
+clock reading taken inside the commit critical section, and never compare
+revisions or expiries themselves. `check` / `check_all` have no store clock.
+
 ### Fjall contracts
 
 The adapter uses one bounded worker for synchronous engine work and cleanup.
@@ -169,6 +184,16 @@ worker, with physical cleanup at the first worker turn after expiry even for
 idle callers. Every session/cursor reserves cleanup admission; retained views
 can delay database-wide reclamation. See [adapter README](adapters/fjall/README.md)
 for exact limits, migration, durability and lifetime contracts.
+
+### Postgres contracts
+
+Runtime sessions need `PostgresSessionLimits`: pools the adapter opens get them,
+and `from_pool` refuses a session without them. `tuning/autovacuum.sql` is an
+operator script outside the migration set; the schema stays at 9.
+
+State-table lock ids are BLAKE3 hashes derived in Rust. Changing their layout
+stops running versions from excluding each other. Written keys lock exclusively,
+keys that are only checked lock shared.
 
 ### Macros
 
@@ -211,8 +236,8 @@ read transaction is not required for this structurally repeatable history.
 
 Mnesis-specific addenda to the shared rules:
 
-- **Rule 3 addendum — `#[non_exhaustive]` is banned on enums, except public *error* enums at the 1.0 freeze.** During experimental development it adds friction without value; on non-error enums it stays banned forever (exhaustive matching catches real bugs). The carve-out (#209): at the 1.0 API freeze, every publicly-reachable **error** enum takes `#[non_exhaustive]` so adding a variant stays a minor change. `KernelError`/`StoreError`/`FjallError` et al. carrying it do **not** contradict the rule — do not "fix" them by stripping it. Private-mod error enums and non-error enums are out of scope.
-- **Rule 3 addendum — adapter error types must be distinct from facade error types** (`InMemoryStore::Error = StoreError` causes double-wrapping); provide `From` impls at known crate-boundary mapping points; `ErrorId` truncation must be visually signaled.
+- **Rule 3 addendum — `#[non_exhaustive]` is banned on enums, except public *error* enums at the 1.0 freeze.** During experimental development it adds friction without value; on non-error enums it stays banned forever (exhaustive matching catches real bugs). The carve-out (#209): at the 1.0 API freeze, every publicly-reachable **error** enum takes `#[non_exhaustive]` so adding a variant stays a minor change. `KernelError`/`RepositoryError`/`FjallError` et al. carrying it do **not** contradict the rule — do not "fix" them by stripping it. Private-mod error enums and non-error enums are out of scope.
+- **Rule 3 addendum — adapter error types must be distinct from facade error types** (`InMemoryStore::Error = RepositoryError` causes double-wrapping); provide `From` impls at known crate-boundary mapping points; `ErrorId` truncation must be visually signaled.
 - **Rule 4 addendum** — typestate builder intermediates are not independently constructable (seal or `pub(crate)` constructors); redundant data eliminated or validated (silent mismatch = corruption); type asymmetries across read/write paths intentional and documented; `pub(crate)` fields get a constructor so adding a field doesn't break construction sites.
 - **Rule 6 addendum** — extension traits for GAT streams (`EventStreamExt`) keep call sites composable; collapse redundant branches that agree at the boundary value.
 

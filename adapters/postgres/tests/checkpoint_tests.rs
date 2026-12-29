@@ -7,6 +7,12 @@
     reason = "native checkpoint contract assertions"
 )]
 
+#[path = "support/database.rs"]
+mod database;
+
+#[path = "support/limits.rs"]
+mod limits;
+
 use std::borrow::Cow;
 use std::io::{Write, stdout};
 use std::num::{NonZeroU32, NonZeroU64};
@@ -41,7 +47,7 @@ type Outcome = Result<NonZeroU64, CheckpointError<PostgresError>>;
 async fn acknowledged_checkpoint_pair_survives_client_process_termination() {
     const CHILD: &str = "MNESIS_POSTGRES_CHECKPOINT_CHILD";
     const ACK: &str = "MNESIS_POSTGRES_CHECKPOINT_ACK";
-    let Ok(url) = std::env::var("DATABASE_URL") else {
+    let Some(url) = database::url() else {
         return;
     };
     let id = StreamKey::from_slice(b"crashed-checkpoint\0");
@@ -104,7 +110,7 @@ async fn runtime_checkpoint_writer_needs_no_key_mutation_event_rewrite_or_ddl() 
     };
     sqlx::raw_sql("DROP ROLE IF EXISTS mnesis_checkpoint_writer; CREATE ROLE mnesis_checkpoint_writer LOGIN; GRANT USAGE ON SCHEMA mnesis TO mnesis_checkpoint_writer; GRANT SELECT ON mnesis._sqlx_migrations, mnesis.history TO mnesis_checkpoint_writer; GRANT SELECT, INSERT ON mnesis.keys TO mnesis_checkpoint_writer; GRANT USAGE ON SEQUENCE mnesis.keys_number_seq TO mnesis_checkpoint_writer; GRANT SELECT ON mnesis.events TO mnesis_checkpoint_writer; GRANT SELECT, INSERT, UPDATE ON mnesis.checkpoints TO mnesis_checkpoint_writer")
         .execute(&pool).await.unwrap();
-    let runtime = sqlx::postgres::PgPoolOptions::new()
+    let runtime = limits::pool_options()
         .max_connections(4)
         .connect_with(
             pool.connect_options()
@@ -214,8 +220,8 @@ fn rejected(result: Outcome, expected: &CheckpointRejection) {
 }
 
 async fn fixture() -> Option<(PostgresStore, PgPool)> {
-    let url = std::env::var("DATABASE_URL").ok()?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let url = database::url()?;
+    let pool = limits::pool_options()
         .max_connections(10)
         .connect(&url)
         .await

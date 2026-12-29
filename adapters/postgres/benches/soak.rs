@@ -7,6 +7,8 @@
 
 #[path = "../tests/support/cluster.rs"]
 mod cluster;
+#[path = "../tests/support/limits.rs"]
+mod limits;
 #[path = "../tests/support/memory.rs"]
 mod memory;
 
@@ -29,7 +31,7 @@ use mnesis_store::{
     AppendError, BatchSize, PendingBatch, PendingEnvelope, RawEventStore, Store, StreamKey,
     Subscription, pending_envelope,
 };
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{Error as SqlxError, PgPool};
 use tokio::sync::Barrier;
 use tokio::task::{JoinSet, yield_now};
@@ -55,7 +57,7 @@ fn consumer(index: u32) -> StreamKey {
 }
 
 async fn pool(options: &PgConnectOptions, name: &str, capacity: u32) -> PgPool {
-    PgPoolOptions::new()
+    limits::pool_options()
         .max_connections(capacity)
         .acquire_timeout(Duration::from_secs(5))
         .connect_with(
@@ -235,7 +237,7 @@ async fn writers(store: &PostgresStore, counts: &mut Counters, length: u64) {
             match result.unwrap() {
                 Ok(_) => committed = committed.checked_add(1).unwrap(),
                 Err(AppendError::Conflict { .. }) => conflicts = conflicts.checked_add(1).unwrap(),
-                Err(AppendError::Store(PostgresError::Sqlx(SqlxError::Database(error))))
+                Err(AppendError::NotApplied(PostgresError::Sqlx(SqlxError::Database(error))))
                     if error.code().as_deref() == Some("55P03") =>
                 {
                     rejected = rejected.checked_add(1).unwrap();

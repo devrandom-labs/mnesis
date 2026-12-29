@@ -6,7 +6,7 @@
 //! cannot fail. A rejection therefore leaves nothing half-applied.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Bound;
 
 use mnesis::{Id, Version};
@@ -14,10 +14,10 @@ use mnesis_store::StreamKey;
 use mnesis_store::checkpoint::{CheckpointMode, CheckpointRejection, CheckpointWrite};
 use mnesis_store::store::AllWatermarkStore;
 use mnesis_store::table::{
-    AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, ExpectedEntry, ExpiredCursor,
-    ExpiredPage, ExpiryTick, KeyCondition, MAX_TABLE_SCAN_BYTES, ScanLimit, ScopedTableBatch,
-    StateTableStore, TableBatch, TableEntry, TableError, TableKey, TableMutation, TablePage,
-    TableRange, TableRejection, validate_table_id,
+    AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, ExpiredCursor, ExpiredPage,
+    ExpiryTick, MAX_TABLE_SCAN_BYTES, ScanLimit, ScopedTableBatch, StateTableStore, TableBatch,
+    TableBatchesError, TableEntry, TableError, TableKey, TableMutation, TablePage, TableRange,
+    TableRejection, check_all_at, validate_table_id,
 };
 
 use crate::{InMemoryAllPos, InMemoryCheckpointStore, InMemoryStore, InMemoryStoreError};
@@ -144,25 +144,6 @@ impl Tables {
     }
 }
 
-fn check_condition(table: Option<&Table>, condition: &KeyCondition) -> Result<(), TableRejection> {
-    let actual = table
-        .and_then(|t| t.rows.get(&condition.key))
-        .map(|entry| entry.revision);
-    let holds = match condition.expected {
-        ExpectedEntry::Absent => actual.is_none(),
-        ExpectedEntry::Revision(revision) => actual == Some(revision),
-        ExpectedEntry::Present => actual.is_some(),
-    };
-    if holds {
-        return Ok(());
-    }
-    Err(TableRejection::Conflict {
-        key: condition.key.clone(),
-        expected: condition.expected,
-        actual,
-    })
-}
-
 /// Combined key and value bytes, or `None` on arithmetic overflow.
 const fn entry_bytes(key_len: usize, value_len: usize) -> Option<usize> {
     key_len.checked_add(value_len)
@@ -187,16 +168,16 @@ fn check_size(mutation: &TableMutation) -> Result<(), TableRejection> {
 }
 
 /// Run every check against `table` (the pre-batch state) and assign revisions
-/// after `last`, changing nothing.
+/// after `last`, changing nothing. `store_now` is the commit's one clock reading.
 fn stage<'a>(
     table: Option<&Table>,
     last: u64,
+    store_now: ExpiryTick,
     batch: &'a TableBatch,
 ) -> Result<Staged<'a>, TableRejection> {
-    batch
-        .conditions()
-        .iter()
-        .try_for_each(|condition| check_condition(table, condition))?;
+    check_all_at(batch.conditions(), store_now, |key| {
+        Ok::<_, TableRejection>(table.and_then(|t| t.rows.get(key)).map(TableEntry::head))
+    })?;
     batch.mutations().iter().try_for_each(check_size)?;
 
     let mut revision = last;
@@ -205,11 +186,7 @@ fn stage<'a>(
         .iter()
         .map(|mutation| {
             Ok(match mutation {
-                TableMutation::Put {
-                    key,
-                    value,
-                    expires_at,
-                } => {
+                TableMutation::Put { key, value, expiry } => {
                     let next = revision
                         .checked_add(1)
                         .and_then(NonZeroU64::new)
@@ -218,7 +195,7 @@ fn stage<'a>(
                     Step::Put(TableEntry {
                         key: key.clone(),
                         revision: next,
-                        expires_at: *expires_at,
+                        expires_at: expiry.map(|e| e.resolve(store_now)).transpose()?,
                         value: value.clone(),
                     })
                 }
@@ -312,8 +289,28 @@ impl StateTableStore for InMemoryStore {
     ) -> Result<CommittedBatch, TableError<Self::Error>> {
         let id = table_id(table)?;
         let mut guard = self.tables.lock().await;
-        let staged = stage(guard.tables.get(id), guard.revision, batch)?;
+        let store_now = self.clock.now_tick();
+        let staged = stage(guard.tables.get(id), guard.revision, store_now, batch)?;
         Ok(guard.publish(id, staged))
+    }
+
+    async fn commit_table_batches(
+        &self,
+        tables: &[ScopedTableBatch<'_>],
+    ) -> Result<Vec<CommittedBatch>, BatchesError> {
+        distinct(tables.iter().map(|scoped| scoped.table))?;
+        let mut guard = self.tables.lock().await;
+        guard.commit_scoped(&HashSet::new(), tables, self.clock.now_tick())
+    }
+
+    /// One lock covers every table, so no batch is ever large enough to
+    /// coarsen it.
+    fn point_lock_keys(&self) -> Option<NonZeroUsize> {
+        Some(NonZeroUsize::MAX)
+    }
+
+    fn current_store_tick(&self) -> Option<ExpiryTick> {
+        Some(self.clock.now_tick())
     }
 }
 
@@ -326,9 +323,10 @@ impl AllWatermarkStore for InMemoryStore {
 }
 
 type AtomicError = AtomicCheckpointError<InMemoryStoreError>;
+type BatchesError = TableBatchesError<InMemoryStoreError>;
 
-fn table_rejected(table: &StreamKey, rejection: TableRejection) -> AtomicError {
-    AtomicCheckpointError::TableRejected {
+fn table_rejected(table: &StreamKey, rejection: TableRejection) -> BatchesError {
+    TableBatchesError::TableRejected {
         table: table.clone(),
         rejection,
     }
@@ -337,12 +335,12 @@ fn table_rejected(table: &StreamKey, rejection: TableRejection) -> AtomicError {
 /// Validate every id and reject repeats.
 fn distinct<'a>(
     tables: impl Iterator<Item = &'a StreamKey>,
-) -> Result<HashSet<&'a StreamKey>, AtomicError> {
+) -> Result<HashSet<&'a StreamKey>, BatchesError> {
     let mut seen = HashSet::new();
     for table in tables {
         table_id(table).map_err(|rejection| table_rejected(table, rejection))?;
         if !seen.insert(table) {
-            return Err(AtomicCheckpointError::DuplicateTable {
+            return Err(TableBatchesError::DuplicateTable {
                 table: table.clone(),
             });
         }
@@ -352,11 +350,13 @@ fn distinct<'a>(
 
 impl Tables {
     /// Stage every batch against the cleared state, then clear and publish.
+    /// Returns one result per batch, in order.
     fn commit_scoped(
         &mut self,
         cleared: &HashSet<&StreamKey>,
         batches: &[ScopedTableBatch<'_>],
-    ) -> Result<(), AtomicError> {
+        store_now: ExpiryTick,
+    ) -> Result<Vec<CommittedBatch>, BatchesError> {
         let mut revision = self.revision;
         let mut staged = Vec::with_capacity(batches.len());
         for scoped in batches {
@@ -365,7 +365,7 @@ impl Tables {
                 .tables
                 .get(id)
                 .filter(|_| !cleared.contains(scoped.table));
-            let batch = stage(current, revision, scoped.batch)
+            let batch = stage(current, revision, store_now, scoped.batch)
                 .map_err(|rejection| table_rejected(scoped.table, rejection))?;
             revision = batch.revision;
             staged.push((id, batch));
@@ -373,10 +373,10 @@ impl Tables {
         for table in cleared {
             self.tables.remove(table.as_bytes());
         }
-        for (id, batch) in staged {
-            self.publish(id, batch);
-        }
-        Ok(())
+        Ok(staged
+            .into_iter()
+            .map(|(id, batch)| self.publish(id, batch))
+            .collect())
     }
 }
 
@@ -395,7 +395,12 @@ impl InMemoryStore {
         distinct(tables.iter().map(|scoped| scoped.table))?;
         // Polled only once the checkpoint lock is held, so the lock order is
         // always checkpoints, then tables.
-        let commit_tables = async { self.tables.lock().await.commit_scoped(&cleared, tables) };
+        let commit_tables = async {
+            let mut guard = self.tables.lock().await;
+            guard.commit_scoped(&cleared, tables, self.clock.now_tick())?;
+            drop(guard);
+            Ok::<_, AtomicError>(())
+        };
         checkpoints.replace_with(id, write, commit_tables).await
     }
 }
@@ -541,10 +546,10 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             atomic_err,
-            AtomicCheckpointError::TableRejected {
+            AtomicCheckpointError::Tables(TableBatchesError::TableRejected {
                 table: ref tbl,
                 rejection: TableRejection::RevisionOverflow,
-            } if tbl == table
+            }) if tbl == table
         ));
         assert_eq!(
             CheckpointStore::<Vec<u8>, Version>::hydrate_checkpoint(store, &ckpt, NonZeroU32::MIN,)

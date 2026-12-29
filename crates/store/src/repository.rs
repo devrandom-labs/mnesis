@@ -9,20 +9,23 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::TypeId;
 use core::borrow::Borrow;
-use core::future::Future;
+use core::future::{self, Future};
 use core::marker::PhantomData;
 
 use mnesis::{Aggregate, AggregateRoot, DomainEvent, EventOf, Events, Version};
 
-use futures::TryStreamExt;
+use futures::{StreamExt as _, TryStreamExt};
 
 use crate::codec::{Decode, Encode};
 use crate::envelope::{EnvelopeError, PendingBatch, PersistedEnvelope, pending_envelope};
-use crate::error::{AppendError, LoadWithError, StoreError};
+use crate::error::{AppendError, LoadWithError, RepositoryError};
 use crate::metadata::MetadataProvider;
+use crate::saga::CommittedReaction;
 use crate::store::{AllPosition, RawEventStore, Store};
 use crate::stream_id::StreamKey;
+use crate::unconfirmed::{Attempt, Evidence, Unconfirmed};
 use crate::upcasting::EventMorsel;
 use crate::value::{Payload, SchemaVersion};
 
@@ -79,8 +82,8 @@ use crate::value::{Payload, SchemaVersion};
 /// - [`Decode`] errors (deserialization failures on read)
 /// - [`KernelError`](mnesis::KernelError) (version mismatch during replay)
 ///
-/// [`StoreError`] can represent all four via its
-/// `Adapter`, `Encode`, `Decode`, and `Kernel` variants. Use `StoreError`
+/// [`RepositoryError`] can represent all four via its
+/// `Adapter`, `Encode`, `Decode`, and `Kernel` variants. Use `RepositoryError`
 /// as `Self::Error` or define a custom error with `From` impls.
 pub trait Repository<A: Aggregate>: Send + Sync {
     /// The error type for repository operations.
@@ -126,6 +129,39 @@ pub trait Repository<A: Aggregate>: Send + Sync {
         aggregate: &mut AggregateRoot<A>,
         events: &Events<EventOf<A>, N>,
     ) -> impl Future<Output = Result<Self::Position, Self::Error>> + Send;
+
+    /// [`save`](Self::save) the events a saga reacted with, and remember them
+    /// when their outcome stays unknown, so that
+    /// [`recover_reaction`](Self::recover_reaction) can find them.
+    ///
+    /// `trigger` names the type of the upstream event. [`SagaRepository`]
+    /// calls this; applications do not. The default remembers nothing. A
+    /// decorator must forward this method and `recover_reaction` to the
+    /// repository it wraps, or sagas behind it lose that recovery.
+    ///
+    /// [`SagaRepository`]: crate::SagaRepository
+    fn save_reaction<const N: usize>(
+        &self,
+        aggregate: &mut AggregateRoot<A>,
+        events: &Events<EventOf<A>, N>,
+        _trigger: TypeId,
+    ) -> impl Future<Output = Result<Self::Position, Self::Error>> + Send {
+        self.save(aggregate, events)
+    }
+
+    /// The oldest [`save_reaction`](Self::save_reaction) for this trigger type
+    /// whose outcome was unknown, if the stream shows that it committed and
+    /// `aggregate` already contains it. Each is returned once.
+    ///
+    /// `project` is applied to every stored event of that save.
+    fn recover_reaction<T: Send>(
+        &self,
+        _aggregate: &AggregateRoot<A>,
+        _trigger: TypeId,
+        _project: fn(&EventOf<A>) -> Option<T>,
+    ) -> impl Future<Output = Result<Option<CommittedReaction<T>>, Self::Error>> + Send {
+        future::ready(Ok(None))
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -149,6 +185,16 @@ pub(crate) trait ReplayFrom<A: Aggregate>: Send + Sync {
         root: AggregateRoot<A>,
         from: Version,
     ) -> impl Future<Output = Result<AggregateRoot<A>, Self::Error>> + Send;
+
+    /// Replay the events after `root`, which is at version `at`. The flag says
+    /// whether the same read found the stream to reach `at`; if not, the root is
+    /// returned unchanged and is ahead of the stream.
+    #[cfg(feature = "snapshot")]
+    fn resume(
+        &self,
+        root: AggregateRoot<A>,
+        at: Version,
+    ) -> impl Future<Output = Result<(AggregateRoot<A>, bool), Self::Error>> + Send;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -243,6 +289,7 @@ pub struct EventStore<S, C, A, M = ()> {
     store: Store<S>,
     codec: Arc<C>,
     meta: Arc<M>,
+    unconfirmed: Unconfirmed,
     _aggregate: PhantomData<fn() -> A>,
 }
 
@@ -254,12 +301,13 @@ impl<S, C, A, M> EventStore<S, C, A, M> {
             store,
             codec: Arc::new(codec),
             meta: Arc::new(meta),
+            unconfirmed: Unconfirmed::default(),
             _aggregate: PhantomData,
         }
     }
 }
 
-impl<S, C, A, M> ReplayFrom<A> for EventStore<S, C, A, M>
+impl<S, C, A, M> EventStore<S, C, A, M>
 where
     A: Aggregate,
     S: RawEventStore + 'static,
@@ -268,9 +316,13 @@ where
     S::Stream: Send,
     M: Send + Sync + 'static,
 {
-    type Error =
-        StoreError<S::Error, <C as Encode<EventOf<A>>>::Error, <C as Decode<EventOf<A>>>::Error>;
-
+    /// Fold the stream from `from` (inclusive) into `root`, except the event at
+    /// `applied`, which `root` already contains. The flag says whether there
+    /// was any event to read.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the three-source RepositoryError return is intrinsic to the contract"
+    )]
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(
@@ -285,11 +337,19 @@ where
             )
         )
     )]
-    async fn replay_from(
+    async fn fold_stream(
         &self,
         root: AggregateRoot<A>,
         from: Version,
-    ) -> Result<AggregateRoot<A>, Self::Error> {
+        applied: Option<Version>,
+    ) -> Result<
+        (AggregateRoot<A>, bool),
+        RepositoryError<
+            S::Error,
+            <C as Encode<EventOf<A>>>::Error,
+            <C as Decode<EventOf<A>>>::Error,
+        >,
+    > {
         // Clone everything into function-local owned values. The
         // combinator closure captures the locals (Arc clones), with no
         // borrow of `&self`. See the doc comment on `EventStore` for the
@@ -301,29 +361,66 @@ where
             .raw()
             .read_stream(&StreamKey::from_slice(root.id().as_ref()), from)
             .await
-            .map_err(StoreError::Adapter)?;
+            .map_err(RepositoryError::Adapter)?;
 
         let loaded = raw_stream
-            .map_err(StoreError::Adapter)
-            .try_fold(root, move |mut r, env| {
+            .map_err(RepositoryError::Adapter)
+            .try_fold((root, false), move |(mut r, _), env| {
                 let codec = Arc::<C>::clone(&codec);
                 async move {
                     let version = env.version();
-                    // `out` is the codec's Output<'a>: either an owned
-                    // `EventOf<A>` or a `&EventOf<A>`. `.borrow()` yields
-                    // `&EventOf<A>` in both arms (std Borrow blanket impls),
-                    // and is consumed in-place by `replay` so it never
-                    // escapes (avoids the GAT `'static` implication).
-                    let out = <C as Decode<EventOf<A>>>::decode(&codec, &env)
-                        .map_err(StoreError::Decode)?;
-                    r.replay(version, out.borrow())?;
-                    Ok(r)
+                    if applied != Some(version) {
+                        // `out` is the codec's Output<'a>: either an owned
+                        // `EventOf<A>` or a `&EventOf<A>`. `.borrow()` yields
+                        // `&EventOf<A>` in both arms (std Borrow blanket impls),
+                        // and is consumed in-place by `replay` so it never
+                        // escapes (avoids the GAT `'static` implication).
+                        let out = <C as Decode<EventOf<A>>>::decode(&codec, &env)
+                            .map_err(RepositoryError::Decode)?;
+                        r.replay(version, out.borrow())?;
+                    }
+                    Ok((r, true))
                 }
             })
             .await?;
         #[cfg(feature = "tracing")]
-        tracing::Span::current().record("version", tracing::field::debug(&loaded.version()));
+        tracing::Span::current().record("version", tracing::field::debug(&loaded.0.version()));
         Ok(loaded)
+    }
+}
+
+impl<S, C, A, M> ReplayFrom<A> for EventStore<S, C, A, M>
+where
+    A: Aggregate,
+    S: RawEventStore + 'static,
+    for<'a> C: Encode<EventOf<A>> + Decode<EventOf<A>, Output<'a>: Borrow<EventOf<A>>> + 'static,
+    EventOf<A>: DomainEvent,
+    S::Stream: Send,
+    M: Send + Sync + 'static,
+{
+    type Error = RepositoryError<
+        S::Error,
+        <C as Encode<EventOf<A>>>::Error,
+        <C as Decode<EventOf<A>>>::Error,
+    >;
+
+    async fn replay_from(
+        &self,
+        root: AggregateRoot<A>,
+        from: Version,
+    ) -> Result<AggregateRoot<A>, Self::Error> {
+        self.fold_stream(root, from, None)
+            .await
+            .map(|(loaded, _)| loaded)
+    }
+
+    #[cfg(feature = "snapshot")]
+    async fn resume(
+        &self,
+        root: AggregateRoot<A>,
+        at: Version,
+    ) -> Result<(AggregateRoot<A>, bool), Self::Error> {
+        self.fold_stream(root, at, Some(at)).await
     }
 }
 
@@ -336,8 +433,11 @@ where
     S::Stream: Send,
     M: MetadataProvider<EventOf<A>>,
 {
-    type Error =
-        StoreError<S::Error, <C as Encode<EventOf<A>>>::Error, <C as Decode<EventOf<A>>>::Error>;
+    type Error = RepositoryError<
+        S::Error,
+        <C as Encode<EventOf<A>>>::Error,
+        <C as Decode<EventOf<A>>>::Error,
+    >;
 
     type Position = S::AllPosition;
 
@@ -354,7 +454,59 @@ where
         // The no-upcaster save stamps SchemaVersion::INITIAL as the schema
         // version on every event — the schema-version-lookup function
         // is only needed when an upcaster is in play. See `save_with`.
-        save_events::<A, S, C, _, M, N>(self, aggregate, events, |_| None).await
+        save_events::<A, S, C, _, M, N>(self, aggregate, events, |_| None, None).await
+    }
+
+    async fn save_reaction<const N: usize>(
+        &self,
+        aggregate: &mut AggregateRoot<A>,
+        events: &Events<EventOf<A>, N>,
+        trigger: TypeId,
+    ) -> Result<Self::Position, Self::Error> {
+        save_events::<A, S, C, _, M, N>(self, aggregate, events, |_| None, Some(trigger)).await
+    }
+
+    async fn recover_reaction<T: Send>(
+        &self,
+        aggregate: &AggregateRoot<A>,
+        trigger: TypeId,
+        project: fn(&EventOf<A>) -> Option<T>,
+    ) -> Result<Option<CommittedReaction<T>>, Self::Error> {
+        let Some(head) = aggregate.version() else {
+            return Ok(None);
+        };
+        let key = StreamKey::from_slice(aggregate.id().as_ref());
+        for attempt in self.unconfirmed.attempts(&key, trigger, head) {
+            let stored: Vec<PersistedEnvelope> = self
+                .store
+                .raw()
+                .read_stream(&key, attempt.first_version())
+                .await
+                .map_err(RepositoryError::Adapter)?
+                .take(attempt.len())
+                .try_collect()
+                .await
+                .map_err(RepositoryError::Adapter)?;
+            match attempt.evidence(&stored) {
+                Evidence::Pending => {}
+                Evidence::Superseded => self.unconfirmed.forget(&attempt),
+                Evidence::Committed => {
+                    let mut intents = Vec::new();
+                    for env in &stored {
+                        let event = <C as Decode<EventOf<A>>>::decode(&self.codec, env)
+                            .map_err(RepositoryError::Decode)?;
+                        intents
+                            .extend(project(event.borrow()).map(|intent| (env.version(), intent)));
+                    }
+                    self.unconfirmed.forget(&attempt);
+                    return Ok(Some(CommittedReaction {
+                        version: attempt.last_version(),
+                        intents,
+                    }));
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -439,12 +591,12 @@ impl<S, C, A, M> EventStore<S, C, A, M> {
             .raw()
             .read_stream(&StreamKey::from_slice(root.id().as_ref()), Version::INITIAL)
             .await
-            .map_err(|e| LoadWithError::Store(StoreError::Adapter(e)))?;
+            .map_err(|e| LoadWithError::Store(RepositoryError::Adapter(e)))?;
 
         let verify_original = Arc::new(verify_original);
         let upcast = Arc::new(upcast);
         let loaded = raw_stream
-            .map_err(|e| LoadWithError::Store(StoreError::Adapter(e)))
+            .map_err(|e| LoadWithError::Store(RepositoryError::Adapter(e)))
             .try_fold(root, move |mut r, env| {
                 let codec = Arc::<C>::clone(&codec);
                 let upcast = Arc::<F>::clone(&upcast);
@@ -464,11 +616,11 @@ impl<S, C, A, M> EventStore<S, C, A, M> {
                             transformed.schema_version(),
                             transformed.payload(),
                         )
-                        .map_err(|e| LoadWithError::Store(StoreError::EnvelopeSynthesis(e)))?;
+                        .map_err(|e| LoadWithError::Store(RepositoryError::EnvelopeSynthesis(e)))?;
                     let out = <C as Decode<EventOf<A>>>::decode(&codec, &upcast_env)
-                        .map_err(|e| LoadWithError::Store(StoreError::Decode(e)))?;
+                        .map_err(|e| LoadWithError::Store(RepositoryError::Decode(e)))?;
                     r.replay(version, out.borrow())
-                        .map_err(|e| LoadWithError::Store(StoreError::Kernel(e)))?;
+                        .map_err(|e| LoadWithError::Store(RepositoryError::Kernel(e)))?;
                     Ok(r)
                 }
             })
@@ -502,7 +654,11 @@ impl<S, C, A, M> EventStore<S, C, A, M> {
         current_version: F,
     ) -> Result<
         S::AllPosition,
-        StoreError<S::Error, <C as Encode<EventOf<A>>>::Error, <C as Decode<EventOf<A>>>::Error>,
+        RepositoryError<
+            S::Error,
+            <C as Encode<EventOf<A>>>::Error,
+            <C as Decode<EventOf<A>>>::Error,
+        >,
     >
     where
         A: Aggregate,
@@ -512,17 +668,34 @@ impl<S, C, A, M> EventStore<S, C, A, M> {
         EventOf<A>: DomainEvent,
         M: MetadataProvider<EventOf<A>>,
     {
-        save_events::<A, S, C, _, M, N>(self, aggregate, events, current_version).await
+        save_events::<A, S, C, _, M, N>(self, aggregate, events, current_version, None).await
+    }
+}
+
+fn append_failure<A, EncErr, DecErr>(error: AppendError<A>) -> RepositoryError<A, EncErr, DecErr> {
+    match error {
+        AppendError::Conflict {
+            stream_id,
+            expected,
+            actual,
+        } => RepositoryError::Conflict {
+            stream_id,
+            expected,
+            actual,
+        },
+        // Either way the adapter's error keeps its own provenance.
+        AppendError::NotApplied(e) | AppendError::Store(e) => RepositoryError::Adapter(e),
     }
 }
 
 // Single save path shared between Repository::save (no upcaster, always stamps
 // SchemaVersion::INITIAL) and EventStore::save_with (uses the user's current_version
-// fn). Encode-only — the decode shape is irrelevant on the write path, so this
+// fn). A saga's save names its trigger, so an unknown outcome is remembered.
+// Encode-only — the decode shape is irrelevant on the write path, so this
 // serves owning and borrowing codecs alike.
 #[allow(
     clippy::type_complexity,
-    reason = "the three-source StoreError return is intrinsic to the contract; an alias would hide \
+    reason = "the three-source RepositoryError return is intrinsic to the contract; an alias would hide \
               which domains the save path can fail from"
 )]
 #[cfg_attr(
@@ -545,9 +718,10 @@ async fn save_events<A, S, C, F, M, const N: usize>(
     aggregate: &mut AggregateRoot<A>,
     events: &Events<EventOf<A>, N>,
     current_version: F,
+    trigger: Option<TypeId>,
 ) -> Result<
     S::AllPosition,
-    StoreError<S::Error, <C as Encode<EventOf<A>>>::Error, <C as Decode<EventOf<A>>>::Error>,
+    RepositoryError<S::Error, <C as Encode<EventOf<A>>>::Error, <C as Decode<EventOf<A>>>::Error>,
 >
 where
     A: Aggregate,
@@ -560,13 +734,13 @@ where
     aggregate
         .commit_version(events)
         .map_err(|error| match error {
-            mnesis::KernelError::VersionOverflow => StoreError::VersionOverflow,
-            cause => StoreError::Kernel(cause),
+            mnesis::KernelError::VersionOverflow => RepositoryError::VersionOverflow,
+            cause => RepositoryError::Kernel(cause),
         })?;
     let expected_version = aggregate.version();
 
     let mut next_version =
-        first_persisted_version(expected_version).ok_or(StoreError::VersionOverflow)?;
+        first_persisted_version(expected_version).ok_or(RepositoryError::VersionOverflow)?;
 
     // Encode head and tail separately so the non-emptiness `Events` guarantees
     // survives into `PendingBatch` — `from_parts` needs no runtime check and no
@@ -577,10 +751,10 @@ where
     let (head, tail) = {
         let encode_at = |event: &EventOf<A>, version: Version| {
             let payload_bytes = <C as Encode<EventOf<A>>>::encode(&facade.codec, event)
-                .map_err(StoreError::Encode)?;
+                .map_err(RepositoryError::Encode)?;
             let payload = Payload::from_bytes(payload_bytes)
                 .map_err(EnvelopeError::from)
-                .map_err(StoreError::from)?;
+                .map_err(RepositoryError::from)?;
             let schema_version = current_version(event.name()).unwrap_or(SchemaVersion::INITIAL);
 
             let metadata = facade.meta.metadata(version, event, &payload);
@@ -593,44 +767,57 @@ where
                 Some(m) => builder.metadata(m.into_bytes()).build(),
                 None => builder.build(),
             }
-            .map_err(StoreError::from)
+            .map_err(RepositoryError::from)
         };
 
         let head = encode_at(events.first(), next_version)?;
         let mut tail = Vec::with_capacity(events.rest().len());
         for event in events.rest() {
-            next_version = next_version.next().ok_or(StoreError::VersionOverflow)?;
+            next_version = next_version
+                .next()
+                .ok_or(RepositoryError::VersionOverflow)?;
             tail.push(encode_at(event, next_version)?);
         }
         (head, tail)
     };
 
-    let position = facade
+    let key = StreamKey::from_slice(aggregate.id().as_ref());
+    let watched = trigger.map(|event| {
+        facade
+            .unconfirmed
+            .watch(Attempt::new(key.clone(), event, head.clone(), tail.clone()))
+    });
+    let appended = facade
         .store
         .raw()
         .append(
-            &StreamKey::from_slice(aggregate.id().as_ref()),
+            &key,
             expected_version,
             PendingBatch::from_parts(&head, &tail),
         )
-        .await
-        .map_err(|err| match err {
-            AppendError::Conflict {
-                stream_id,
-                expected,
-                actual,
-            } => StoreError::Conflict {
-                stream_id,
-                expected,
-                actual,
-            },
-            AppendError::Store(e) => StoreError::Adapter(e),
-        })?;
+        .await;
+    let position = match appended {
+        Ok(position) => position,
+        Err(error) => {
+            // `Store` may be an unknown outcome: dropping the attempt records it.
+            if let Some(attempt) = watched
+                && !matches!(error, AppendError::Store(_))
+            {
+                attempt.not_applied();
+            }
+            return Err(append_failure(error));
+        }
+    };
 
     #[cfg(feature = "tracing")]
     tracing::Span::current().record("position", tracing::field::debug(&position));
 
+    // If the fold fails, the events are durable but the caller gets an error, so
+    // `watched` must still be recorded.
     aggregate.commit_persisted(events)?;
+    if let Some(attempt) = watched {
+        attempt.committed();
+    }
     Ok(position)
 }
 

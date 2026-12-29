@@ -1,5 +1,7 @@
 use mnesis::ErrorId;
 use mnesis_store::envelope::EnvelopeError;
+use mnesis_store::{ErrorProvenance, StoreError};
+use sqlx::error::DatabaseError;
 
 use crate::History;
 
@@ -54,6 +56,19 @@ pub enum PostgresError {
     /// An asynchronous or unsafe native setting cannot receive durable acknowledgement.
     #[error("postgres setting {setting}=off cannot provide the durable write profile")]
     Durability { setting: ErrorId<32> },
+
+    /// The server clock reads before 1970, so it has no state-table expiry tick.
+    #[error("postgres server clock reads before the UNIX epoch")]
+    ServerClock(#[source] std::num::TryFromIntError),
+
+    /// A session of the caller's pool leaves a wait unlimited. Apply
+    /// [`PostgresSessionLimits`](crate::PostgresSessionLimits) in its
+    /// `after_connect`.
+    #[error("postgres setting {setting}=0 leaves store calls without a deadline")]
+    SessionLimits {
+        /// The disabled PostgreSQL setting.
+        setting: &'static str,
+    },
 
     /// A `sqlx`/postgres I/O, connection, or query error.
     #[error("postgres error: {0}")]
@@ -140,10 +155,279 @@ impl PostgresError {
     }
 }
 
+/// Conditions that end a transaction without a commit and can pass by
+/// themselves. Everything else, such as a missing table, a refused privilege or
+/// `40003` (completion unknown), is lasting or uncertain. Codes are from
+/// [Appendix A](https://www.postgresql.org/docs/current/errcodes-appendix.html).
+fn is_passing_sqlstate(code: &str) -> bool {
+    // Class 08: connection exception.
+    code.starts_with("08")
+        || matches!(
+            code,
+            "25P03" // idle_in_transaction_session_timeout
+                | "40001" // serialization_failure
+                | "40P01" // deadlock_detected
+                | "53300" // too_many_connections
+                | "55P03" // lock_not_available, including lock_timeout
+                | "57014" // query_canceled, including statement_timeout
+                | "57P01" // admin_shutdown
+                | "57P02" // crash_shutdown
+                | "57P03" // cannot_connect_now
+        )
+}
+
+/// A failure while awaiting `COMMIT` never reaches this: [`PostgresError::commit`]
+/// already separated it, keeping only explicit server rollbacks as `Sqlx`.
+fn sqlx_provenance(error: &sqlx::Error) -> ErrorProvenance {
+    let passing = match error {
+        sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_) => true,
+        sqlx::Error::Database(native) => is_passing(native.as_ref()),
+        // The rest report an unexpected row, schema or configuration.
+        _ => false,
+    };
+    if passing {
+        ErrorProvenance::NotApplied
+    } else {
+        ErrorProvenance::Store
+    }
+}
+
+fn is_passing(native: &dyn DatabaseError) -> bool {
+    native.code().as_deref().is_some_and(is_passing_sqlstate)
+}
+
+impl StoreError for PostgresError {
+    fn provenance(&self) -> ErrorProvenance {
+        match self {
+            Self::Sqlx(source) | Self::Wake(source) => sqlx_provenance(source),
+            // Lasting or uncertain: repeating the same call cannot cure overflow,
+            // row limits, schema/history mismatches, or an unknown commit.
+            Self::SizeOverflow { .. }
+            | Self::Migration(_)
+            | Self::Schema { .. }
+            | Self::HistoryMismatch { .. }
+            | Self::DatabaseHistory
+            | Self::FutureTransaction
+            | Self::RowLimit { .. }
+            | Self::PoolCapacity { .. }
+            | Self::Durability { .. }
+            | Self::ServerClock(_)
+            | Self::SessionLimits { .. }
+            | Self::CommitUnknown(_)
+            | Self::EnvelopeCorrupt { .. }
+            | Self::CorruptRow { .. }
+            | Self::Frame { .. }
+            | Self::OutstandingHandles { .. }
+            | Self::ListenerTask(_) => ErrorProvenance::Store,
+            #[cfg(feature = "export")]
+            Self::ExportRequest(_) | Self::ExportReply(_) | Self::ExportTask(_) => {
+                ErrorProvenance::Store
+            }
+        }
+    }
+}
+
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "test code")]
+#[allow(clippy::unwrap_used, clippy::panic, reason = "test code")]
 mod tests {
+    use std::borrow::Cow;
+    use std::error::Error;
+    use std::fmt;
+    use std::io;
+
+    use mnesis_store::checkpoint::CheckpointError;
+    use mnesis_store::inbox::InboxError;
+    use mnesis_store::{AppendError, TableBatchesError, TableError};
+    use sqlx::error::ErrorKind;
+
     use super::*;
+
+    /// A server error carrying only its SQLSTATE.
+    #[derive(Debug)]
+    struct Refused(&'static str);
+
+    impl fmt::Display for Refused {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl Error for Refused {}
+
+    impl DatabaseError for Refused {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed(self.0))
+        }
+        fn as_error(&self) -> &(dyn Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
+    }
+
+    fn refused(code: &'static str) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(Refused(code)))
+    }
+
+    const PASSING: [&str; 16] = [
+        "08000", "08001", "08003", "08004", "08006", "08007", "08P01", "25P03", "40001", "40P01",
+        "53300", "55P03", "57014", "57P01", "57P02", "57P03",
+    ];
+
+    /// Every other code of Appendix A, as shipped in PostgreSQL 18's
+    /// `errcodes.txt`.
+    const LASTING: &[&str] = &[
+        "00000", "01000", "0100C", "01008", "01003", "01007", "01006", "01004", "01P01", "02000",
+        "02001", "03000", "09000", "0A000", "0B000", "0F000", "0F001", "0L000", "0LP01", "0P000",
+        "0Z000", "0Z002", "10608", "20000", "21000", "22000", "2202E", "22021", "22008", "22012",
+        "22005", "2200B", "22022", "22015", "2201E", "22014", "22016", "2201F", "2201G", "22018",
+        "22007", "22019", "2200D", "22025", "22P06", "22010", "22023", "22013", "2201B", "2201W",
+        "2201X", "2202H", "2202G", "22009", "2200C", "2200G", "22004", "22002", "22003", "2200H",
+        "22026", "22001", "22011", "22027", "22024", "2200F", "22P01", "22P02", "22P03", "22P04",
+        "22P05", "2200L", "2200M", "2200N", "2200S", "2200T", "22030", "22031", "22032", "22033",
+        "22034", "22035", "22036", "22037", "22038", "22039", "2203A", "2203B", "2203C", "2203D",
+        "2203E", "2203F", "2203G", "23000", "23001", "23502", "23503", "23505", "23514", "23P01",
+        "24000", "25000", "25001", "25002", "25008", "25003", "25004", "25005", "25006", "25007",
+        "25P01", "25P02", "25P04", "26000", "27000", "28000", "28P01", "2B000", "2BP01", "2D000",
+        "2F000", "2F005", "2F002", "2F003", "2F004", "34000", "38000", "38001", "38002", "38003",
+        "38004", "39000", "39001", "39004", "39P01", "39P02", "39P03", "3B000", "3B001", "3D000",
+        "3F000", "40000", "40002", "40003", "42000", "42601", "42501", "42846", "42803", "42P20",
+        "42P19", "42830", "42602", "42622", "42939", "42804", "42P18", "42P21", "42P22", "42809",
+        "428C9", "42703", "42883", "42P01", "42P02", "42704", "42701", "42P03", "42P04", "42723",
+        "42P05", "42P06", "42P07", "42712", "42710", "42702", "42725", "42P08", "42P09", "42P10",
+        "42611", "42P11", "42P12", "42P13", "42P14", "42P15", "42P16", "42P17", "44000", "53000",
+        "53100", "53200", "53400", "54000", "54001", "54011", "54023", "55000", "55006", "55P02",
+        "55P04", "57000", "57P04", "57P05", "58000", "58030", "58P01", "58P02", "58P03", "F0000",
+        "F0001", "HV000", "HV005", "HV002", "HV010", "HV021", "HV024", "HV007", "HV008", "HV004",
+        "HV006", "HV091", "HV00B", "HV00C", "HV00D", "HV090", "HV00A", "HV009", "HV014", "HV001",
+        "HV00P", "HV00J", "HV00K", "HV00Q", "HV00R", "HV00L", "HV00M", "HV00N", "P0000", "P0001",
+        "P0002", "P0003", "P0004", "XX000", "XX001", "XX002",
+    ];
+
+    #[test]
+    fn listed_sqlstate_is_not_applied() {
+        for code in PASSING {
+            assert_eq!(
+                PostgresError::Sqlx(refused(code)).provenance(),
+                ErrorProvenance::NotApplied,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn unlisted_sqlstate_is_store() {
+        for code in LASTING {
+            assert_eq!(
+                PostgresError::Sqlx(refused(code)).provenance(),
+                ErrorProvenance::Store,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn sqlx_error_without_a_sqlstate_follows_the_connection_rule() {
+        let lost = || sqlx::Error::Io(io::Error::from(io::ErrorKind::ConnectionReset));
+        for passing in [sqlx::Error::PoolTimedOut, sqlx::Error::PoolClosed, lost()] {
+            assert_eq!(sqlx_provenance(&passing), ErrorProvenance::NotApplied);
+        }
+        for lasting in [
+            sqlx::Error::RowNotFound,
+            sqlx::Error::WorkerCrashed,
+            sqlx::Error::ColumnNotFound("value".to_owned()),
+            sqlx::Error::Protocol("unexpected message".to_owned()),
+        ] {
+            assert_eq!(sqlx_provenance(&lasting), ErrorProvenance::Store);
+        }
+        assert_eq!(
+            PostgresError::Wake(lost()).provenance(),
+            ErrorProvenance::NotApplied
+        );
+    }
+
+    /// The same failure means something else once `COMMIT` was sent.
+    #[test]
+    fn commit_answer_decides_provenance() {
+        for (code, expected) in [
+            ("40001", ErrorProvenance::NotApplied),
+            ("40P01", ErrorProvenance::NotApplied),
+            ("23505", ErrorProvenance::Store),
+            ("40003", ErrorProvenance::Store),
+            ("55P03", ErrorProvenance::Store),
+            ("57014", ErrorProvenance::Store),
+            ("57P01", ErrorProvenance::Store),
+        ] {
+            assert_eq!(
+                PostgresError::commit(refused(code)).provenance(),
+                expected,
+                "{code}"
+            );
+        }
+        assert_eq!(
+            PostgresError::commit(sqlx::Error::Io(io::Error::from(
+                io::ErrorKind::ConnectionReset
+            )))
+            .provenance(),
+            ErrorProvenance::Store
+        );
+    }
+
+    #[test]
+    fn variant_equals_provenance() {
+        let passing = || PostgresError::Sqlx(sqlx::Error::PoolTimedOut);
+        let lasting = || PostgresError::CommitUnknown(sqlx::Error::PoolTimedOut);
+        assert!(matches!(
+            TableError::from_store(passing()),
+            TableError::NotApplied(_)
+        ));
+        assert!(matches!(
+            TableError::from_store(lasting()),
+            TableError::Store(_)
+        ));
+        assert!(matches!(
+            TableBatchesError::from_store(passing()),
+            TableBatchesError::NotApplied(_)
+        ));
+        assert!(matches!(
+            TableBatchesError::from_store(lasting()),
+            TableBatchesError::Store(_)
+        ));
+        assert!(matches!(
+            CheckpointError::from_store(passing()),
+            CheckpointError::NotApplied(_)
+        ));
+        assert!(matches!(
+            CheckpointError::from_store(lasting()),
+            CheckpointError::Store(_)
+        ));
+        assert!(matches!(
+            AppendError::from_store(passing()),
+            AppendError::NotApplied(_)
+        ));
+        assert!(matches!(
+            AppendError::from_store(lasting()),
+            AppendError::Store(_)
+        ));
+        assert!(matches!(
+            InboxError::from_store(passing()),
+            InboxError::NotApplied(_)
+        ));
+        assert!(matches!(
+            InboxError::from_store(lasting()),
+            InboxError::Store(_)
+        ));
+    }
 
     /// Verify `PostgresError` satisfies the bounds required by `RawEventStore::Error`.
     #[test]

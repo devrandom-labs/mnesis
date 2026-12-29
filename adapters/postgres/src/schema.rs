@@ -5,7 +5,7 @@ use sqlx::migrate::{Migrate, Migrator};
 use sqlx::{Connection, PgConnection, PgPool, Postgres, QueryBuilder};
 
 use crate::error::PostgresError;
-use crate::{History, durability, history};
+use crate::{History, durability, history, session};
 
 static MIGRATIONS: LazyLock<Migrator> = LazyLock::new(|| {
     let mut migrator = sqlx::migrate!("./migrations");
@@ -55,6 +55,7 @@ pub async fn migrate(pool: &PgPool) -> Result<(), PostgresError> {
 pub async fn validate_pool(pool: &PgPool) -> Result<History, PostgresError> {
     let mut connection = pool.acquire().await.map_err(PostgresError::Sqlx)?;
     connection.close_on_drop();
+    session::validate(&mut connection).await?;
     validate(&mut connection).await
 }
 

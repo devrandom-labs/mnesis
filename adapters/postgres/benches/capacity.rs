@@ -7,6 +7,8 @@
 
 #[path = "../tests/support/cluster.rs"]
 mod cluster;
+#[path = "../tests/support/limits.rs"]
+mod limits;
 #[path = "../tests/support/memory.rs"]
 mod memory;
 
@@ -26,7 +28,7 @@ use mnesis_store::{
     AppendError, BatchSize, PendingBatch, PendingEnvelope, RawEventStore, StreamKey,
     pending_envelope,
 };
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 use tokio::sync::Barrier;
 use tokio::task::{JoinSet, yield_now};
@@ -91,7 +93,7 @@ impl Fixture {
             .application_name("mnesis-capacity")
             .ssl_mode(PgSslMode::Disable)
             .options([("statement_timeout", "30s"), ("lock_timeout", "5s")]);
-        let pool = PgPoolOptions::new()
+        let pool = limits::pool_options()
             .max_connections(POOL)
             .acquire_timeout(Duration::from_secs(30))
             .connect_with(options)

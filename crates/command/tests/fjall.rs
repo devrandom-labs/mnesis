@@ -15,7 +15,7 @@ use mnesis_command::{
 };
 use mnesis_fjall::{Durability, FjallError, FjallStore};
 use mnesis_store::{
-    Decode, PendingBatch, RawEventStore, Store, StoreError, StreamKey, pending_envelope,
+    Decode, PendingBatch, RawEventStore, RepositoryError, Store, StreamKey, pending_envelope,
 };
 
 #[path = "support/counter.rs"]
@@ -134,7 +134,7 @@ async fn persist(store: &Store<FjallStore>) -> Saved {
 
 fn corrupt<T>(outcome: Result<T, Error<Rejection, NonZeroU64, FjallError>>) {
     assert!(matches!(outcome, Err(Error::Failed(cause))
-        if matches!(*cause, Cause::Store(StoreError::Decode(CodecError::Json(ref source)))
+        if matches!(*cause, Cause::Store(RepositoryError::Decode(CodecError::Json(ref source)))
             if source.is_syntax())));
 }
 
