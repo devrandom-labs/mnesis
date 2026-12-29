@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.5](https://github.com/devrandom-labs/mnesis/compare/mnesis-inmemory-v0.8.4...mnesis-inmemory-v0.8.5) - 2026-12-28
+
+### Other
+
+- release v0.8.4 ([#445](https://github.com/devrandom-labs/mnesis/pull/445))
+
+## [0.8.4](https://github.com/devrandom-labs/mnesis/compare/mnesis-inmemory-v0.8.3...mnesis-inmemory-v0.8.4) - 2026-12-27
+
+### Other
+
+- release v0.8.4 ([#444](https://github.com/devrandom-labs/mnesis/pull/444))
+
 ## [0.8.3](https://github.com/devrandom-labs/mnesis/compare/mnesis-inmemory-v0.8.2...mnesis-inmemory-v0.8.3) - 2026-12-27
 
 ### Added
