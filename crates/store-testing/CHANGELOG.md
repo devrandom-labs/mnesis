@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/devrandom-labs/mnesis/compare/mnesis-store-testing-v0.8.5...mnesis-store-testing-v0.9.0) - 2026-12-29
+
+### Added
+
+- [**breaking**] multi-table read-precondition batch commits, store-authoritative lease clocks, and provenance split (v0.9.0) ([#449](https://github.com/devrandom-labs/mnesis/pull/449))
+
 ## [0.8.5](https://github.com/devrandom-labs/mnesis/compare/mnesis-store-testing-v0.8.4...mnesis-store-testing-v0.8.5) - 2026-12-28
 
 ### Other
